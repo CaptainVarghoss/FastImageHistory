@@ -1,0 +1,224 @@
+#Fast-History-Tab {
+    height: 100%;
+    width: 100%;
+    overflow: hidden;
+}
+
+.fh-browser-container {
+    display: flex;
+    flex-direction: row;
+    width: 100%;
+    height: 100%;
+    min-height: 0;
+    overflow: hidden;
+}
+
+.fh-browser-container .browser-folder-tree-container {
+    flex: 0 0 auto;
+    height: 100%;
+    min-height: 0;
+    overflow: auto;
+}
+
+.fh-browser-container .browser-folder-tree-splitter {
+    flex: 0 0 auto;
+    height: 100%;
+}
+
+.fh-fullcontent-container {
+    flex: 1 1 0%;
+    min-width: 0;
+    width: 0;
+    height: 100%;
+    min-height: 0;
+    display: flex;
+    flex-direction: column;
+    overflow: hidden;
+    margin-left: 0.2rem;
+}
+
+.fh-header-bar {
+    flex: 0 0 auto;
+    width: 100%;
+    height: auto;
+    min-height: 2.5rem;
+    display: flex;
+    flex-wrap: wrap;
+    align-items: center;
+    gap: 0.25rem 0.4rem;
+    padding: 0.2rem 0.4rem;
+    overflow: visible;
+    white-space: normal;
+}
+
+.fh-header-bar .refresh-button {
+    margin: 0.1rem 0.15rem;
+}
+
+.fh-header-bar .browser-header-buttons {
+    display: inline-flex;
+    flex-wrap: wrap;
+    align-items: center;
+    gap: 0.3rem;
+}
+
+.fh-header-bar .input_filter_container.bottom_filter {
+    display: inline-flex;
+    align-items: center;
+    flex: 0 1 16rem;
+    min-width: 10rem;
+    max-width: 24rem;
+    margin: 0;
+}
+
+.fh-header-bar .input_filter_container.bottom_filter input {
+    width: 100%;
+}
+
+.fh-header-bar .clear_input_icon.bottom_filter {
+    top: auto;
+}
+
+.fh-btn-active {
+    background-color: var(--emphasis) !important;
+    color: var(--emphasis-text, #fff) !important;
+    border-color: var(--emphasis) !important;
+}
+
+.fh-status-pill {
+    display: inline-flex;
+    align-items: center;
+    gap: 0.3rem;
+    padding: 0.05rem 0.45rem;
+    border-radius: 999px;
+    background-color: var(--background-soft);
+    border: 1px solid var(--light-border, var(--border-color));
+    font-size: 0.78rem;
+    color: var(--text-soft);
+}
+
+.fh-live-dot {
+    width: 0.45rem;
+    height: 0.45rem;
+    border-radius: 50%;
+    background-color: #777;
+    display: inline-block;
+}
+
+.fh-live-dot.fh-live-on {
+    background-color: #3ddc84;
+    box-shadow: 0 0 4px #3ddc84;
+}
+
+.fh-live-dot.fh-live-busy {
+    background-color: #f5b942;
+    box-shadow: 0 0 4px #f5b942;
+}
+
+.fh-content-container {
+    flex: 1 1 0%;
+    min-height: 0;
+    height: 0;
+    width: 100%;
+    overflow-y: auto;
+    overflow-x: hidden;
+    padding: 0.25rem 0.35rem 3rem 0.35rem;
+    white-space: normal;
+}
+
+.fh-content-container .image-block-starred {
+    box-shadow: 0 0 2px 1px var(--star);
+}
+
+.fh-content-container .browser-list-entry.image-block-starred,
+.fh-content-container .browser-details-list-entry.image-block-starred {
+    box-shadow: inset 3px 0 0 0 var(--star);
+    padding-left: 0.3rem;
+}
+
+.fh-load-more-bar {
+    width: 100%;
+    display: flex;
+    align-items: center;
+    justify-content: center;
+    gap: 0.6rem;
+    padding: 0.8rem 0.5rem;
+    color: var(--text-soft);
+    font-size: 0.85rem;
+}
+
+.fh-empty-state {
+    padding: 2rem 1rem;
+    text-align: center;
+    color: var(--text-soft);
+}
+
+.fh-exif-modal-backdrop {
+    position: fixed;
+    inset: 0;
+    background: rgba(0, 0, 0, 0.65);
+    z-index: 10600;
+    display: flex;
+    align-items: center;
+    justify-content: center;
+    padding: 1rem;
+}
+
+.fh-exif-modal {
+    width: min(56rem, 95vw);
+    max-height: 85vh;
+    display: flex;
+    flex-direction: column;
+}
+
+.fh-exif-modal .modal-body {
+    overflow: auto;
+    font-size: 0.85rem;
+}
+
+.fh-exif-table {
+    width: 100%;
+    border-collapse: collapse;
+    margin-top: 0.5rem;
+}
+
+.fh-exif-table th,
+.fh-exif-table td {
+    border: 1px solid var(--light-border, var(--border-color));
+    padding: 0.3rem 0.5rem;
+    vertical-align: top;
+    text-align: left;
+    word-break: break-word;
+}
+
+.fh-exif-table th {
+    width: 13rem;
+    background-color: var(--background-soft);
+    color: var(--text-strong);
+}
+
+.fh-exif-pre {
+    white-space: pre-wrap;
+    word-break: break-word;
+    background-color: var(--background);
+    border: 1px solid var(--light-border, var(--border-color));
+    border-radius: 0.25rem;
+    padding: 0.5rem;
+    max-height: 14rem;
+    overflow: auto;
+    font-size: 0.8rem;
+}
+
+.fh-help-popover {
+    max-width: 28rem;
+    padding: 0.55rem 0.7rem;
+    font-size: 0.82rem;
+    line-height: 1.45;
+    white-space: normal;
+}
+
+.fh-help-popover code {
+    background-color: var(--background-soft);
+    padding: 0.05rem 0.25rem;
+    border-radius: 0.2rem;
+}

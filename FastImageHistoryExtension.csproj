@@ -1,0 +1,38 @@
+<Project Sdk="Microsoft.NET.Sdk.Web">
+    <PropertyGroup>
+        <TargetFramework>net8.0</TargetFramework>
+        <OutputType>library</OutputType>
+        <AssemblyName>FastImageHistoryExtension</AssemblyName>
+        <InvariantGlobalization>true</InvariantGlobalization>
+        <RollForward>Major</RollForward>
+        <CopyLocalLockFileAssemblies>false</CopyLocalLockFileAssemblies>
+        <NuGetAudit>false</NuGetAudit>
+        <NoWarn>$(NoWarn);CS1998;NU1901;NU1902;NU1903;NU1904;MSB3277</NoWarn>
+    </PropertyGroup>
+    <ItemGroup>
+        <Reference Include="SwarmUI">
+            <HintPath>../../bin/live_release/SwarmUI.dll</HintPath>
+            <Private>false</Private>
+        </Reference>
+        <Reference Include="FreneticUtilities">
+            <HintPath>../../bin/live_release/FreneticUtilities.dll</HintPath>
+            <Private>false</Private>
+        </Reference>
+        <Reference Include="LiteDB">
+            <HintPath>../../bin/live_release/LiteDB.dll</HintPath>
+            <Private>false</Private>
+        </Reference>
+        <Reference Include="Newtonsoft.Json">
+            <HintPath>../../bin/live_release/Newtonsoft.Json.dll</HintPath>
+            <Private>false</Private>
+        </Reference>
+        <Reference Include="SixLabors.ImageSharp">
+            <HintPath>../../bin/live_release/SixLabors.ImageSharp.dll</HintPath>
+            <Private>false</Private>
+        </Reference>
+        <None Remove="**" />
+        <Content Remove="**" />
+        <Compile Include="../../GlobalSuppressions.cs" />
+        <Compile Include="../../GlobalUsings.cs" />
+    </ItemGroup>
+</Project>
