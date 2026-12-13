@@ -28,7 +28,7 @@ public class FastImageHistoryExtension : Extension
         ExtensionAuthor = "Local Extension";
         Description = "High-performance Image History replacement tab with live filesystem watching, unlimited cached thumbnails, and full EXIF keyword search.";
         License = "MIT";
-        Version = "1.0.0";
+        Version = "1.0.1";
         Tags = ["tabs", "ui"];
 
         ScriptFiles.Add("Assets/fast_history.js");
