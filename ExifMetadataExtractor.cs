@@ -1,16 +1,12 @@
+using ATL;
 using FreneticUtilities.FreneticExtensions;
+using ImageMagick;
 using Newtonsoft.Json;
 using Newtonsoft.Json.Linq;
-using SixLabors.ImageSharp;
-using SixLabors.ImageSharp.Metadata.Profiles.Exif;
-using SixLabors.ImageSharp.Metadata.Profiles.Iptc;
-using SixLabors.ImageSharp.Metadata.Profiles.Xmp;
-using SwarmUI.Media;
 using SwarmUI.Utils;
 using System.Buffers.Binary;
 using System.IO;
 using System.Text.RegularExpressions;
-using ISImage = SixLabors.ImageSharp.Image;
 
 namespace FastImageHistoryExtension;
 
@@ -43,6 +39,16 @@ public static class ExifMetadataExtractor
     private static readonly HashSet<string> Mp4ContainerExtensions =
     [
         "mp4", "mov", "m4v"
+    ];
+
+    private static readonly HashSet<string> AudioExtensions =
+    [
+        "mp3", "aac", "wav", "flac", "ogg"
+    ];
+
+    private static readonly HashSet<string> SkippedAttributePrefixes =
+    [
+        "date:", "png:ihdr", "png:chrm", "png:gama", "png:phys", "png:srgb", "png:time", "png:text", "icc:"
     ];
 
     private static readonly Regex XmlTagRegex = new("<[^>]+>", RegexOptions.Compiled);
@@ -101,33 +107,45 @@ public static class ExifMetadataExtractor
             try
             {
                 using FileStream fs = new(filePath, FileMode.Open, FileAccess.Read, FileShare.ReadWrite | FileShare.Delete);
-                ImageInfo info = ISImage.Identify(fs);
-                if (info is not null)
+                using MagickImage img = new();
+                img.Ping(fs);
+                if (img.Width > 0 && img.Height > 0)
                 {
-                    result.Width = info.Width;
-                    result.Height = info.Height;
-                    exifTags["Dimensions"] = $"{info.Width}x{info.Height}";
-
-                    if (info.Metadata is not null)
-                    {
-                        embeddedMeta = ReadImageMetadata(info, exifTags, searchBuilder);
-                    }
+                    result.Width = (int)img.Width;
+                    result.Height = (int)img.Height;
+                    exifTags["Dimensions"] = $"{img.Width}x{img.Height}";
                 }
+                embeddedMeta = ReadImageMetadata(img, exifTags, searchBuilder);
             }
             catch (Exception ex)
             {
-                Logs.Debug($"[FastImageHistory] Image.Identify failed for '{filePath}': {ex.Message}");
+                Logs.Debug($"[FastImageHistory] MagickImage.Ping failed for '{filePath}': {ex.Message}");
             }
         }
-        else if (Mp4ContainerExtensions.Contains(ext))
+        else if (Mp4ContainerExtensions.Contains(ext) || ext is "webm" or "mkv" or "avi" || AudioExtensions.Contains(ext))
         {
             try
             {
-                embeddedMeta = ReadMp4Metadata(filePath, result, exifTags, searchBuilder);
+                embeddedMeta = ReadAtlMetadata(filePath, result, exifTags, searchBuilder);
             }
             catch (Exception ex)
             {
-                Logs.Warning($"[FastImageHistory] MP4 metadata read failed for '{filePath}': {ex.Message}");
+                Logs.Debug($"[FastImageHistory] ATL metadata read failed for '{filePath}': {ex.Message}");
+            }
+            if (Mp4ContainerExtensions.Contains(ext))
+            {
+                try
+                {
+                    string mp4Meta = ReadMp4Metadata(filePath, result, exifTags, searchBuilder);
+                    if (string.IsNullOrWhiteSpace(embeddedMeta) && !string.IsNullOrWhiteSpace(mp4Meta))
+                    {
+                        embeddedMeta = mp4Meta;
+                    }
+                }
+                catch (Exception ex)
+                {
+                    Logs.Warning($"[FastImageHistory] MP4 metadata read failed for '{filePath}': {ex.Message}");
+                }
             }
         }
 
@@ -153,20 +171,18 @@ public static class ExifMetadataExtractor
                     try
                     {
                         using FileStream fs = new(previewCandidate, FileMode.Open, FileAccess.Read, FileShare.ReadWrite | FileShare.Delete);
-                        ImageInfo pInfo = ISImage.Identify(fs);
-                        if (pInfo?.Metadata is not null)
+                        using MagickImage pImg = new();
+                        pImg.Ping(fs);
+                        Dictionary<string, string> companionTags = new(StringComparer.OrdinalIgnoreCase);
+                        string candidateMeta = ReadImageMetadata(pImg, companionTags, searchBuilder);
+                        if (!string.IsNullOrWhiteSpace(candidateMeta))
                         {
-                            Dictionary<string, string> companionTags = new(StringComparer.OrdinalIgnoreCase);
-                            string candidateMeta = ReadImageMetadata(pInfo, companionTags, searchBuilder);
-                            if (!string.IsNullOrWhiteSpace(candidateMeta))
+                            embeddedMeta = candidateMeta;
+                            foreach ((string ck, string cv) in companionTags)
                             {
-                                embeddedMeta = candidateMeta;
-                                foreach ((string ck, string cv) in companionTags)
-                                {
-                                    AddTag(exifTags, searchBuilder, ck, cv);
-                                }
-                                break;
+                                AddTag(exifTags, searchBuilder, ck, cv);
                             }
+                            break;
                         }
                     }
                     catch (Exception) { }
@@ -232,43 +248,63 @@ public static class ExifMetadataExtractor
         return obj.Count > 0 ? obj.ToString(Formatting.None) : null;
     }
 
-    private static string ReadImageMetadata(ImageInfo info, Dictionary<string, string> exifTags, StringBuilder searchBuilder)
+    private static string ReadImageMetadata(MagickImage img, Dictionary<string, string> exifTags, StringBuilder searchBuilder)
     {
         string primarySwarmMeta = null;
         string comfyPromptChunk = null;
         string comfyWorkflowChunk = null;
         Dictionary<string, string> extraPngChunks = new(StringComparer.OrdinalIgnoreCase);
 
-        // 1. PNG Text Chunks (tEXt / zTXt / iTXt)
-        var pngMeta = info.Metadata.GetPngMetadata();
-        if (pngMeta?.TextData is not null)
+        // 1. PNG Text Chunks & GIF Comments via ImageMagick attributes
+        foreach (string rawAttr in img.AttributeNames)
         {
-            foreach (var chunk in pngMeta.TextData)
+            if (string.IsNullOrWhiteSpace(rawAttr))
             {
-                if (string.IsNullOrWhiteSpace(chunk.Keyword) || string.IsNullOrWhiteSpace(chunk.Value))
-                {
-                    continue;
-                }
-                string kw = chunk.Keyword.Trim();
-                string val = chunk.Value.Trim();
-                if (kw.Equals("parameters", StringComparison.OrdinalIgnoreCase))
-                {
-                    primarySwarmMeta ??= val;
-                }
-                else if (kw.Equals("prompt", StringComparison.OrdinalIgnoreCase))
-                {
-                    comfyPromptChunk ??= val;
-                }
-                else if (kw.Equals("workflow", StringComparison.OrdinalIgnoreCase))
-                {
-                    comfyWorkflowChunk ??= val;
-                }
-                else
-                {
-                    extraPngChunks[kw] = val;
-                }
-                AddTag(exifTags, searchBuilder, $"PNG:{kw}", val);
+                continue;
             }
+            string attrLower = rawAttr.ToLowerFast();
+            bool skip = false;
+            foreach (string prefix in SkippedAttributePrefixes)
+            {
+                if (attrLower.StartsWith(prefix, StringComparison.Ordinal))
+                {
+                    skip = true;
+                    break;
+                }
+            }
+            if (skip)
+            {
+                continue;
+            }
+            string val = img.GetAttribute(rawAttr)?.Trim();
+            if (string.IsNullOrWhiteSpace(val))
+            {
+                continue;
+            }
+            if (attrLower == "comment" || attrLower == "gif:comment")
+            {
+                AddTag(exifTags, searchBuilder, "GIF:Comments", val);
+                primarySwarmMeta ??= val;
+                continue;
+            }
+            string kw = attrLower.StartsWith("png:", StringComparison.Ordinal) ? rawAttr[4..].Trim() : rawAttr.Trim();
+            if (kw.Equals("parameters", StringComparison.OrdinalIgnoreCase))
+            {
+                primarySwarmMeta ??= val;
+            }
+            else if (kw.Equals("prompt", StringComparison.OrdinalIgnoreCase))
+            {
+                comfyPromptChunk ??= val;
+            }
+            else if (kw.Equals("workflow", StringComparison.OrdinalIgnoreCase))
+            {
+                comfyWorkflowChunk ??= val;
+            }
+            else
+            {
+                extraPngChunks[kw] = val;
+            }
+            AddTag(exifTags, searchBuilder, $"PNG:{kw}", val);
         }
 
         if (primarySwarmMeta is null && (comfyPromptChunk is not null || comfyWorkflowChunk is not null))
@@ -295,15 +331,16 @@ public static class ExifMetadataExtractor
         }
 
         // 2. EXIF Profile
-        ExifProfile exif = info.Metadata.ExifProfile;
+        IExifProfile exif = img.GetExifProfile();
         if (exif?.Values is not null)
         {
+            byte[] profileData = exif.ToByteArray();
             string exifModel = null;
             string exifUserComment = null;
             foreach (IExifValue val in exif.Values)
             {
                 string tagName = val.Tag.ToString();
-                string strVal = FormatExifValue(val);
+                string strVal = FormatExifValue(val, profileData);
                 if (string.IsNullOrWhiteSpace(strVal))
                 {
                     continue;
@@ -322,11 +359,11 @@ public static class ExifMetadataExtractor
         }
 
         // 3. IPTC Profile
-        IptcProfile iptc = info.Metadata.IptcProfile;
+        IIptcProfile iptc = img.GetIptcProfile();
         if (iptc?.Values is not null)
         {
             Dictionary<string, List<string>> grouped = new(StringComparer.OrdinalIgnoreCase);
-            foreach (IptcValue item in iptc.Values)
+            foreach (IIptcValue item in iptc.Values)
             {
                 if (string.IsNullOrWhiteSpace(item.Value))
                 {
@@ -347,42 +384,68 @@ public static class ExifMetadataExtractor
         }
 
         // 4. XMP Profile
-        XmpProfile xmp = info.Metadata.XmpProfile;
-        if (xmp is not null)
+        byte[] xmpBytes = img.GetXmpProfile()?.ToByteArray() ?? img.GetProfile("xmp")?.ToByteArray();
+        if (xmpBytes is not null && xmpBytes.Length > 0 && xmpBytes.Length <= 512 * 1024)
         {
             try
             {
-                byte[] xmpBytes = xmp.ToByteArray();
-                if (xmpBytes is not null && xmpBytes.Length > 0 && xmpBytes.Length <= 512 * 1024)
+                string xml = Encoding.UTF8.GetString(xmpBytes).Trim('\0', ' ', '\r', '\n');
+                if (!string.IsNullOrWhiteSpace(xml))
                 {
-                    string xml = Encoding.UTF8.GetString(xmpBytes).Trim('\0', ' ', '\r', '\n');
-                    if (!string.IsNullOrWhiteSpace(xml))
+                    string textOnly = WhitespaceRegex.Replace(XmlTagRegex.Replace(xml, " "), " ").Trim();
+                    if (!string.IsNullOrWhiteSpace(textOnly))
                     {
-                        string textOnly = WhitespaceRegex.Replace(XmlTagRegex.Replace(xml, " "), " ").Trim();
-                        if (!string.IsNullOrWhiteSpace(textOnly))
-                        {
-                            AddTag(exifTags, searchBuilder, "XMP", textOnly);
-                        }
-                        searchBuilder.Append(xml.ToLowerFast()).Append(' ');
+                        AddTag(exifTags, searchBuilder, "XMP", textOnly);
                     }
+                    searchBuilder.Append(xml.ToLowerFast()).Append(' ');
                 }
             }
             catch (Exception) { }
         }
 
-        // 5. GIF Comments
-        var gifMeta = info.Metadata.GetGifMetadata();
-        if (gifMeta?.Comments is not null && gifMeta.Comments.Count > 0)
+        return primarySwarmMeta;
+    }
+
+    private static string ReadAtlMetadata(string filePath, ExtractedMediaMetadata result, Dictionary<string, string> exifTags, StringBuilder searchBuilder)
+    {
+        using FileStream fs = new(filePath, FileMode.Open, FileAccess.Read, FileShare.ReadWrite | FileShare.Delete);
+        Track track = new(fs);
+        Dictionary<string, string> atlTags = new(StringComparer.OrdinalIgnoreCase);
+
+        void AddAtl(string key, string val)
         {
-            string joined = string.Join("\n", gifMeta.Comments.Where(c => !string.IsNullOrWhiteSpace(c)));
-            if (!string.IsNullOrWhiteSpace(joined))
+            if (string.IsNullOrWhiteSpace(val))
             {
-                AddTag(exifTags, searchBuilder, "GIF:Comments", joined);
-                primarySwarmMeta ??= joined;
+                return;
             }
+            string clean = val.Trim('\0', ' ');
+            if (string.IsNullOrWhiteSpace(clean))
+            {
+                return;
+            }
+            atlTags[key] = clean;
+            AddTag(exifTags, searchBuilder, $"ATL:{key}", clean);
         }
 
-        return primarySwarmMeta;
+        AddAtl("Comment", track.Comment);
+        AddAtl("Description", track.Description);
+        AddAtl("Title", track.Title);
+        AddAtl("Artist", track.Artist);
+        AddAtl("Album", track.Album);
+        AddAtl("Genre", track.Genre);
+        AddAtl("Copyright", track.Copyright);
+        if (track.Duration > 0 && !exifTags.ContainsKey("Video:Duration"))
+        {
+            AddTag(exifTags, searchBuilder, "Video:Duration", $"{track.Duration}s");
+        }
+        if (track.AdditionalFields is not null)
+        {
+            foreach ((string k, string v) in track.AdditionalFields)
+            {
+                AddAtl(k, v);
+            }
+        }
+        return PickPrimaryVideoMetadata(atlTags);
     }
 
     private static string ReadMp4Metadata(string filePath, ExtractedMediaMetadata result, Dictionary<string, string> exifTags, StringBuilder searchBuilder)
@@ -948,16 +1011,12 @@ public static class ExifMetadataExtractor
         searchBuilder.Append(key.ToLowerFast()).Append(':').Append(value.ToLowerFast()).Append(' ');
     }
 
-    private static string FormatExifValue(IExifValue val)
+    private static string FormatExifValue(IExifValue val, byte[] profileData)
     {
         object raw = val.GetValue();
         if (raw is null)
         {
             return null;
-        }
-        if (raw is EncodedString enc)
-        {
-            return FixPossiblyFlippedUnicode(enc.Text);
         }
         if (raw is string s)
         {
@@ -972,6 +1031,10 @@ public static class ExifMetadataExtractor
             if (bytes.Length == 0)
             {
                 return null;
+            }
+            if (val.Tag == ExifTag.UserComment)
+            {
+                return MetadataHelper.DecodeExifUserComment(bytes, profileData)?.Trim('\0', ' ');
             }
             if (val.Tag == ExifTag.XPTitle || val.Tag == ExifTag.XPComment || val.Tag == ExifTag.XPAuthor || val.Tag == ExifTag.XPKeywords || val.Tag == ExifTag.XPSubject)
             {

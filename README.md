@@ -6,7 +6,7 @@ A self-contained SwarmUI extension inside `src/Extensions/FastImageHistory/` tha
 
 - **No 1,000-item limit**: Indexes and displays all files in your output directory with server-side pagination (`200` items per page + automatic infinite scroll and "Load All" option).
 - **Sub-20ms listing & search**: Keeps a compact LiteDB metadata/EXIF database (`Data/FastImageHistory/<rootHash>/index.ldb`) mirrored in memory so browsing, sorting, and filtering happen in milliseconds rather than minutes.
-- **Zero-pixel-decode EXIF indexing**: Uses `SixLabors.ImageSharp.Image.Identify` to read PNG chunks, EXIF tags, IPTC, XMP, and `.swarm.json`/`.txt` sidecars without decoding full-resolution image buffers.
+- **Fast metadata & EXIF indexing**: Uses ImageMagick header ping (`MagickImage.Ping`), `ATL.Track`, and native container parsers to read PNG chunks, EXIF tags, IPTC, XMP, video/audio tags, and `.swarm.json`/`.txt` sidecars without decoding full-resolution pixel buffers.
 - **Live filesystem sync**: Attaches recursive `FileSystemWatcher`s (with debouncing and automatic error reconciliation) and pushes real-time deltas to the browser over WebSocket (`FastHistoryWatchWS`).
 - **Persistent disk thumbnail cache**: Stores compressed WebP thumbnails (plus animated WebP previews for GIF/animated WebP/video) under `Data/FastImageHistory/<rootHash>/thumbs/` with mtime+size cache validation, HTTP `ETag` / `Cache-Control`, on-demand priority generation, and a background **Cache All Thumbs** pre-warmer.
 - **Robust EXIF & metadata keyword search**:

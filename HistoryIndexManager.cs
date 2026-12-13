@@ -44,7 +44,7 @@ public class IndexedImageRecord
     public bool MetadataIndexed { get; set; } = true;
     public int ExtractorVersion { get; set; } = 1;
 
-    public const int CurrentExtractorVersion = 8;
+    public const int CurrentExtractorVersion = 9;
 
     [BsonIgnore]
     public string CurrentStamp => $"{FileTimeUtc}_{FileSize}";

@@ -1,16 +1,11 @@
 using FreneticUtilities.FreneticExtensions;
-using SixLabors.ImageSharp;
-using SixLabors.ImageSharp.Formats.Webp;
-using SixLabors.ImageSharp.PixelFormats;
-using SixLabors.ImageSharp.Processing;
+using ImageMagick;
+using ImageMagick.Formats;
 using SwarmUI.Accounts;
 using SwarmUI.Core;
 using SwarmUI.Utils;
 using System.IO;
 using System.Security.Cryptography;
-using ISImage = SixLabors.ImageSharp.Image;
-using ISImage32 = SixLabors.ImageSharp.Image<SixLabors.ImageSharp.PixelFormats.Rgba32>;
-using ISImageFrame32 = SixLabors.ImageSharp.ImageFrame<SixLabors.ImageSharp.PixelFormats.Rgba32>;
 
 namespace FastImageHistoryExtension;
 
@@ -21,18 +16,6 @@ public readonly record struct ThumbResult(string FilePath, string ContentType);
 public class ThumbnailService
 {
     public const int MaxThumbEdge = 280;
-
-    private static readonly WebpEncoder StaticThumbEncoder = new()
-    {
-        FileFormat = WebpFileFormatType.Lossy,
-        Quality = 80
-    };
-
-    private static readonly WebpEncoder AnimThumbEncoder = new()
-    {
-        FileFormat = WebpFileFormatType.Lossy,
-        Quality = 65
-    };
 
     private static readonly HashSet<string> ImageExts =
     [
@@ -257,30 +240,28 @@ public class ThumbnailService
             return false;
         }
 
-        using ISImage img = ISImage.Load(sourceBytes);
-        bool isAnimated = AnimatedExts.Contains(ext) && img.Frames.Count > 1;
+        using MagickImageCollection frames = new(sourceBytes);
+        if (frames.Count == 0)
+        {
+            return false;
+        }
+        bool isAnimated = AnimatedExts.Contains(ext) && frames.Count > 1;
 
         if (!isAnimated)
         {
-            img.Mutate(x =>
+            IMagickImage<ushort> img = frames[0];
+            img.AutoOrient();
+            if (img.Width > MaxThumbEdge || img.Height > MaxThumbEdge)
             {
-                x.AutoOrient();
-                if (img.Width > MaxThumbEdge || img.Height > MaxThumbEdge)
-                {
-                    x.Resize(new ResizeOptions
-                    {
-                        Size = new Size(MaxThumbEdge, MaxThumbEdge),
-                        Mode = ResizeMode.Max,
-                        Sampler = KnownResamplers.Triangle
-                    });
-                }
-            });
-            img.Metadata.ExifProfile = null;
-            img.Metadata.XmpProfile = null;
-            img.Metadata.IptcProfile = null;
+                img.Resize(new MagickGeometry((uint)MaxThumbEdge, (uint)MaxThumbEdge));
+            }
+            StripProfiles(img);
+            img.Quality = 80;
+            img.Settings.SetDefines(new WebPWriteDefines() { Lossless = false, AlphaQuality = 80 });
 
             string tempStatic = staticPath + $".tmp.{Guid.NewGuid():N}";
-            await img.SaveAsWebpAsync(tempStatic, StaticThumbEncoder, cancel);
+            byte[] outBytes = img.ToByteArray(MagickFormat.WebP);
+            await File.WriteAllBytesAsync(tempStatic, outBytes, cancel);
             File.Move(tempStatic, staticPath, overwrite: true);
             if (File.Exists(animPath))
             {
@@ -290,42 +271,34 @@ public class ThumbnailService
         }
 
         // Multi-frame GIF / animated WebP: build static first-frame + animated WebP thumb
-        using (ISImage firstFrame = img.Frames.CloneFrame(0))
+        using (IMagickImage<ushort> firstFrame = frames[0].Clone())
         {
+            firstFrame.AutoOrient();
             if (firstFrame.Width > MaxThumbEdge || firstFrame.Height > MaxThumbEdge)
             {
-                firstFrame.Mutate(x => x.Resize(new ResizeOptions
-                {
-                    Size = new Size(MaxThumbEdge, MaxThumbEdge),
-                    Mode = ResizeMode.Max,
-                    Sampler = KnownResamplers.Triangle
-                }));
+                firstFrame.Resize(new MagickGeometry((uint)MaxThumbEdge, (uint)MaxThumbEdge));
             }
+            StripProfiles(firstFrame);
+            firstFrame.Quality = 80;
+            firstFrame.Settings.SetDefines(new WebPWriteDefines() { Lossless = false, AlphaQuality = 80 });
+
             string tempStatic = staticPath + $".tmp.{Guid.NewGuid():N}";
-            await firstFrame.SaveAsWebpAsync(tempStatic, StaticThumbEncoder, cancel);
+            byte[] staticBytes = firstFrame.ToByteArray(MagickFormat.WebP);
+            await File.WriteAllBytesAsync(tempStatic, staticBytes, cancel);
             File.Move(tempStatic, staticPath, overwrite: true);
         }
 
         try
         {
-            using ISImage32 oldImage = img.CloneAs<Rgba32>();
-            int targetWidth = oldImage.Width;
-            int targetHeight = oldImage.Height;
-            if (targetWidth > MaxThumbEdge || targetHeight > MaxThumbEdge)
-            {
-                float scale = (float)MaxThumbEdge / Math.Max(targetWidth, targetHeight);
-                targetWidth = Math.Max(1, (int)Math.Round(targetWidth * scale));
-                targetHeight = Math.Max(1, (int)Math.Round(targetHeight * scale));
-            }
-            using ISImage32 newAnim = new(targetWidth, targetHeight);
+            frames.Coalesce();
+            using MagickImageCollection newAnim = [];
             int timeTotal = 0;
             int timeAccum = 166;
-            for (int i = 0; i < oldImage.Frames.Count; i++)
+            for (int i = 0; i < frames.Count; i++)
             {
-                ISImageFrame32 frame = oldImage.Frames[i];
-                int timeMs = ext == "webp"
-                    ? (int)frame.Metadata.GetWebpMetadata().FrameDelay
-                    : frame.Metadata.GetGifMetadata().FrameDelay * 10;
+                IMagickImage<ushort> frame = frames[i];
+                uint ticks = frame.AnimationTicksPerSecond == 0 ? 100u : frame.AnimationTicksPerSecond;
+                int timeMs = (int)(frame.AnimationDelay * 1000L / ticks);
                 if (timeMs <= 0)
                 {
                     timeMs = 100;
@@ -334,21 +307,18 @@ public class ThumbnailService
                 timeAccum += timeMs;
                 if (timeAccum > 99)
                 {
-                    if (frame.Width != targetWidth || frame.Height != targetHeight)
+                    IMagickImage<ushort> animFrame = frame.Clone();
+                    if (animFrame.Width > MaxThumbEdge || animFrame.Height > MaxThumbEdge)
                     {
-                        using ISImage32 frameImg = new(frame.Width, frame.Height);
-                        frameImg.Frames.AddFrame(frame);
-                        frameImg.Frames.RemoveFrame(0);
-                        frameImg.Mutate(m => m.Resize(targetWidth, targetHeight, KnownResamplers.Triangle));
-                        frame = frameImg.Frames[0];
-                        frame.Metadata.GetWebpMetadata().FrameDelay = (uint)timeAccum;
-                        newAnim.Frames.AddFrame(frame);
+                        animFrame.Resize(new MagickGeometry((uint)MaxThumbEdge, (uint)MaxThumbEdge));
                     }
-                    else
-                    {
-                        frame.Metadata.GetWebpMetadata().FrameDelay = (uint)timeAccum;
-                        newAnim.Frames.AddFrame(frame);
-                    }
+                    StripProfiles(animFrame);
+                    animFrame.ResetPage();
+                    animFrame.AnimationTicksPerSecond = 1000;
+                    animFrame.AnimationDelay = (uint)timeAccum;
+                    animFrame.AnimationIterations = 0;
+                    animFrame.Quality = 65;
+                    newAnim.Add(animFrame);
                     timeAccum = 0;
                 }
                 if (timeTotal > 5000)
@@ -356,12 +326,12 @@ public class ThumbnailService
                     break;
                 }
             }
-            if (newAnim.Frames.Count > 1)
+            if (newAnim.Count > 1)
             {
-                newAnim.Frames.RemoveFrame(0);
-                newAnim.Metadata.GetWebpMetadata().RepeatCount = 0;
+                newAnim[0].Settings.SetDefines(new WebPWriteDefines() { Lossless = false, AlphaQuality = 65 });
                 string tempAnim = animPath + $".tmp.{Guid.NewGuid():N}";
-                await newAnim.SaveAsWebpAsync(tempAnim, AnimThumbEncoder, cancel);
+                byte[] animBytes = newAnim.ToByteArray(MagickFormat.WebP);
+                await File.WriteAllBytesAsync(tempAnim, animBytes, cancel);
                 File.Move(tempAnim, animPath, overwrite: true);
             }
         }
@@ -371,6 +341,14 @@ public class ThumbnailService
         }
 
         return true;
+    }
+
+    private static void StripProfiles(IMagickImage<ushort> img)
+    {
+        foreach (string prof in new List<string>(img.ProfileNames))
+        {
+            img.RemoveProfile(prof);
+        }
     }
 
     private static async Task<bool> GenerateVideoThumbAsync(string sourceFullPath, string staticPath, string animPath, CancellationToken cancel)
@@ -383,18 +361,18 @@ public class ThumbnailService
             try
             {
                 byte[] jpgBytes = await File.ReadAllBytesAsync(existingJpg, cancel);
-                using ISImage img = ISImage.Load(jpgBytes);
+                using MagickImage img = new(jpgBytes);
+                img.AutoOrient();
                 if (img.Width > MaxThumbEdge || img.Height > MaxThumbEdge)
                 {
-                    img.Mutate(x => x.Resize(new ResizeOptions
-                    {
-                        Size = new Size(MaxThumbEdge, MaxThumbEdge),
-                        Mode = ResizeMode.Max,
-                        Sampler = KnownResamplers.Triangle
-                    }));
+                    img.Resize(new MagickGeometry((uint)MaxThumbEdge, (uint)MaxThumbEdge));
                 }
+                StripProfiles(img);
+                img.Quality = 80;
+                img.Settings.SetDefines(new WebPWriteDefines() { Lossless = false, AlphaQuality = 80 });
                 string tempStatic = staticPath + $".tmp.{Guid.NewGuid():N}";
-                await img.SaveAsWebpAsync(tempStatic, StaticThumbEncoder, cancel);
+                byte[] outBytes = img.ToByteArray(MagickFormat.WebP);
+                await File.WriteAllBytesAsync(tempStatic, outBytes, cancel);
                 File.Move(tempStatic, staticPath, overwrite: true);
 
                 string existingAnim = baseNoExt + ".swarmpreview.webp";
