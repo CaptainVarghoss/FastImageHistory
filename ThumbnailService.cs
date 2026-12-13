@@ -297,7 +297,7 @@ public class ThumbnailService
             for (int i = 0; i < frames.Count; i++)
             {
                 IMagickImage<ushort> frame = frames[i];
-                uint ticks = frame.AnimationTicksPerSecond == 0 ? 100u : frame.AnimationTicksPerSecond;
+                int ticks = frame.AnimationTicksPerSecond <= 0 ? 100 : frame.AnimationTicksPerSecond;
                 int timeMs = (int)(frame.AnimationDelay * 1000L / ticks);
                 if (timeMs <= 0)
                 {
