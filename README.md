@@ -1,6 +1,8 @@
 # Fast Image History Extension for SwarmUI
 
-A self-contained SwarmUI extension inside `src/Extensions/FastImageHistory/` that adds a **Fast History** tab alongside the built-in **History** tab—with no edits to any core SwarmUI files.
+A SwarmUI extension that adds a **Fast History** tab to replace the built-in **History** tab.
+This improves performance, automatically updates the database, and keeps the database synced in real-time.
+
 
 ## What It Fixes & Adds
 
