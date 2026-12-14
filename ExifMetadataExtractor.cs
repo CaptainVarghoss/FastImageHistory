@@ -6,6 +6,7 @@ using Newtonsoft.Json.Linq;
 using SwarmUI.Utils;
 using System.Buffers.Binary;
 using System.IO;
+using System.IO.Compression;
 using System.Text.RegularExpressions;
 
 namespace FastImageHistoryExtension;
@@ -104,23 +105,7 @@ public static class ExifMetadataExtractor
         string embeddedMeta = null;
         if (ImageIdentifiableExtensions.Contains(ext))
         {
-            try
-            {
-                using FileStream fs = new(filePath, FileMode.Open, FileAccess.Read, FileShare.ReadWrite | FileShare.Delete);
-                using MagickImage img = new();
-                img.Ping(fs);
-                if (img.Width > 0 && img.Height > 0)
-                {
-                    result.Width = (int)img.Width;
-                    result.Height = (int)img.Height;
-                    exifTags["Dimensions"] = $"{img.Width}x{img.Height}";
-                }
-                embeddedMeta = ReadImageMetadata(img, exifTags, searchBuilder);
-            }
-            catch (Exception ex)
-            {
-                Logs.Debug($"[FastImageHistory] MagickImage.Ping failed for '{filePath}': {ex.Message}");
-            }
+            embeddedMeta = ReadImageHeaderAndMetadata(filePath, ext, result, exifTags, searchBuilder);
         }
         else if (Mp4ContainerExtensions.Contains(ext) || ext is "webm" or "mkv" or "avi" || AudioExtensions.Contains(ext))
         {
@@ -170,11 +155,10 @@ public static class ExifMetadataExtractor
                     }
                     try
                     {
-                        using FileStream fs = new(previewCandidate, FileMode.Open, FileAccess.Read, FileShare.ReadWrite | FileShare.Delete);
-                        using MagickImage pImg = new();
-                        pImg.Ping(fs);
+                        ExtractedMediaMetadata compMeta = new();
                         Dictionary<string, string> companionTags = new(StringComparer.OrdinalIgnoreCase);
-                        string candidateMeta = ReadImageMetadata(pImg, companionTags, searchBuilder);
+                        string compExt = previewCandidate.AfterLast('.').ToLowerFast();
+                        string candidateMeta = ReadImageHeaderAndMetadata(previewCandidate, compExt, compMeta, companionTags, searchBuilder);
                         if (!string.IsNullOrWhiteSpace(candidateMeta))
                         {
                             embeddedMeta = candidateMeta;
@@ -248,12 +232,498 @@ public static class ExifMetadataExtractor
         return obj.Count > 0 ? obj.ToString(Formatting.None) : null;
     }
 
+    private static string ReadImageHeaderAndMetadata(string filePath, string ext, ExtractedMediaMetadata result, Dictionary<string, string> exifTags, StringBuilder searchBuilder)
+    {
+        try
+        {
+            using FileStream fs = new(filePath, FileMode.Open, FileAccess.Read, FileShare.ReadWrite | FileShare.Delete);
+            if (ext == "png" && TryReadPngFast(fs, result, exifTags, searchBuilder, out string pngMeta))
+            {
+                return pngMeta;
+            }
+            if (ext == "webp" && TryReadWebpFast(fs, result, exifTags, searchBuilder, out string webpMeta))
+            {
+                return webpMeta;
+            }
+            if ((ext == "jpg" || ext == "jpeg") && TryReadJpegFast(fs, result, exifTags, searchBuilder, out string jpgMeta))
+            {
+                return jpgMeta;
+            }
+
+            // Full MagickImage load (not Ping) for GIF/TIFF/BMP/TGA/QOI or fallback so profiles & trailing attributes are read reliably
+            fs.Position = 0;
+            using MagickImage img = new(fs);
+            if (img.Width > 0 && img.Height > 0 && result.Width <= 0)
+            {
+                result.Width = (int)img.Width;
+                result.Height = (int)img.Height;
+                exifTags["Dimensions"] = $"{img.Width}x{img.Height}";
+            }
+            return ReadImageMetadata(img, exifTags, searchBuilder);
+        }
+        catch (Exception ex)
+        {
+            Logs.Debug($"[FastImageHistory] Image metadata read failed for '{filePath}': {ex.Message}");
+            return null;
+        }
+    }
+
+    private static string CombinePngChunks(Dictionary<string, string> pngChunks)
+    {
+        if (pngChunks.Count == 0)
+        {
+            return null;
+        }
+        if (pngChunks.TryGetValue("parameters", out string parametersVal) && !string.IsNullOrWhiteSpace(parametersVal))
+        {
+            return parametersVal;
+        }
+        pngChunks.TryGetValue("prompt", out string promptVal);
+        pngChunks.TryGetValue("workflow", out string workflowVal);
+        if (!string.IsNullOrWhiteSpace(promptVal) && !string.IsNullOrWhiteSpace(workflowVal))
+        {
+            JObject combined = [];
+            try { combined["prompt"] = JToken.Parse(promptVal); } catch { combined["prompt"] = promptVal; }
+            try { combined["workflow"] = JToken.Parse(workflowVal); } catch { combined["workflow"] = workflowVal; }
+            return combined.ToString(Formatting.None);
+        }
+        if (!string.IsNullOrWhiteSpace(promptVal))
+        {
+            return promptVal;
+        }
+        if (!string.IsNullOrWhiteSpace(workflowVal))
+        {
+            return workflowVal;
+        }
+        return pngChunks.Count == 1 ? pngChunks.Values.First() : JsonConvert.SerializeObject(pngChunks);
+    }
+
+    private static string ReadExifProfile(IExifProfile exif, Dictionary<string, string> exifTags, StringBuilder searchBuilder)
+    {
+        if (exif?.Values is null)
+        {
+            return null;
+        }
+        byte[] profileData = exif.ToByteArray();
+        string exifModel = null;
+        string exifUserComment = null;
+        foreach (IExifValue val in exif.Values)
+        {
+            string tagName = val.Tag.ToString();
+            string strVal = FormatExifValue(val, profileData);
+            if (string.IsNullOrWhiteSpace(strVal))
+            {
+                continue;
+            }
+            if (val.Tag == ExifTag.Model)
+            {
+                exifModel = strVal;
+            }
+            else if (val.Tag == ExifTag.UserComment)
+            {
+                exifUserComment = strVal;
+            }
+            AddTag(exifTags, searchBuilder, tagName, strVal);
+        }
+        return exifUserComment ?? exifModel;
+    }
+
+    private static string ReadExifBytes(byte[] rawBytes, Dictionary<string, string> exifTags, StringBuilder searchBuilder)
+    {
+        if (rawBytes is null || rawBytes.Length < 4)
+        {
+            return null;
+        }
+        try
+        {
+            byte[] stripped = rawBytes;
+            if (rawBytes.Length > 6 && rawBytes[0] == 'E' && rawBytes[1] == 'x' && rawBytes[2] == 'i' && rawBytes[3] == 'f' && rawBytes[4] == 0 && rawBytes[5] == 0)
+            {
+                stripped = rawBytes[6..];
+            }
+            ExifProfile prof = new(stripped);
+            if (prof.Values.Count == 0 && !ReferenceEquals(stripped, rawBytes))
+            {
+                prof = new(rawBytes);
+            }
+            return ReadExifProfile(prof, exifTags, searchBuilder);
+        }
+        catch (Exception)
+        {
+            return null;
+        }
+    }
+
+    private static void ReadIptcProfile(IIptcProfile iptc, Dictionary<string, string> exifTags, StringBuilder searchBuilder)
+    {
+        if (iptc?.Values is null)
+        {
+            return;
+        }
+        Dictionary<string, List<string>> grouped = new(StringComparer.OrdinalIgnoreCase);
+        foreach (IIptcValue item in iptc.Values)
+        {
+            if (string.IsNullOrWhiteSpace(item.Value))
+            {
+                continue;
+            }
+            string key = $"IPTC:{item.Tag}";
+            if (!grouped.TryGetValue(key, out List<string> list))
+            {
+                list = [];
+                grouped[key] = list;
+            }
+            list.Add(item.Value.Trim());
+        }
+        foreach ((string key, List<string> list) in grouped)
+        {
+            AddTag(exifTags, searchBuilder, key, string.Join(", ", list));
+        }
+    }
+
+    private static void ReadXmpBytes(byte[] xmpBytes, Dictionary<string, string> exifTags, StringBuilder searchBuilder)
+    {
+        if (xmpBytes is null || xmpBytes.Length == 0 || xmpBytes.Length > 2 * 1024 * 1024)
+        {
+            return;
+        }
+        try
+        {
+            string xml = Encoding.UTF8.GetString(xmpBytes).Trim('\0', ' ', '\r', '\n');
+            if (!string.IsNullOrWhiteSpace(xml))
+            {
+                string textOnly = WhitespaceRegex.Replace(XmlTagRegex.Replace(xml, " "), " ").Trim();
+                if (!string.IsNullOrWhiteSpace(textOnly))
+                {
+                    AddTag(exifTags, searchBuilder, "XMP", textOnly);
+                }
+                searchBuilder.Append(xml.ToLowerFast()).Append(' ');
+            }
+        }
+        catch (Exception) { }
+    }
+
+    private static bool TryReadPngFast(FileStream fs, ExtractedMediaMetadata result, Dictionary<string, string> exifTags, StringBuilder searchBuilder, out string primaryMeta)
+    {
+        primaryMeta = null;
+        byte[] sig = new byte[8];
+        if (fs.Read(sig, 0, 8) < 8 || sig[0] != 0x89 || sig[1] != 0x50 || sig[2] != 0x4E || sig[3] != 0x47)
+        {
+            return false;
+        }
+        Dictionary<string, string> pngChunks = new(StringComparer.OrdinalIgnoreCase);
+        string exifMeta = null;
+        byte[] hdr = new byte[8];
+        long fileLen = fs.Length;
+        while (fs.Position + 8 <= fileLen)
+        {
+            if (fs.Read(hdr, 0, 8) < 8)
+            {
+                break;
+            }
+            uint len = BinaryPrimitives.ReadUInt32BigEndian(hdr.AsSpan(0, 4));
+            string type = Encoding.Latin1.GetString(hdr, 4, 4);
+            long dataStart = fs.Position;
+            long nextChunkPos = dataStart + len + 4;
+            if (nextChunkPos > fileLen)
+            {
+                break;
+            }
+            if (type == "IHDR" && len >= 8)
+            {
+                byte[] ihdr = new byte[8];
+                if (fs.Read(ihdr, 0, 8) == 8)
+                {
+                    int w = BinaryPrimitives.ReadInt32BigEndian(ihdr.AsSpan(0, 4));
+                    int h = BinaryPrimitives.ReadInt32BigEndian(ihdr.AsSpan(4, 4));
+                    if (w > 0 && h > 0)
+                    {
+                        result.Width = w;
+                        result.Height = h;
+                        exifTags["Dimensions"] = $"{w}x{h}";
+                    }
+                }
+            }
+            else if (type is "tEXt" or "zTXt" or "iTXt" or "eXIf" && len > 0 && len <= 16 * 1024 * 1024)
+            {
+                byte[] buf = new byte[len];
+                if (fs.Read(buf, 0, buf.Length) == buf.Length)
+                {
+                    if (type == "eXIf")
+                    {
+                        exifMeta ??= ReadExifBytes(buf, exifTags, searchBuilder);
+                    }
+                    else
+                    {
+                        (string kw, string val) = ParsePngTextChunk(type, buf);
+                        if (!string.IsNullOrWhiteSpace(kw) && !string.IsNullOrWhiteSpace(val))
+                        {
+                            pngChunks[kw] = val;
+                            AddTag(exifTags, searchBuilder, $"PNG:{kw}", val);
+                            if (kw.Contains("xmp", StringComparison.OrdinalIgnoreCase))
+                            {
+                                ReadXmpBytes(Encoding.UTF8.GetBytes(val), exifTags, searchBuilder);
+                            }
+                        }
+                    }
+                }
+            }
+            else if (type == "IEND")
+            {
+                break;
+            }
+            fs.Position = nextChunkPos;
+        }
+        primaryMeta = CombinePngChunks(pngChunks) ?? exifMeta;
+        return result.Width > 0 && result.Height > 0;
+    }
+
+    private static (string Key, string Value) ParsePngTextChunk(string chunkType, byte[] data)
+    {
+        int nul = Array.IndexOf(data, (byte)0);
+        if (nul <= 0 || nul + 1 >= data.Length)
+        {
+            return (null, null);
+        }
+        string keyword = Encoding.Latin1.GetString(data, 0, nul).Trim();
+        if (chunkType == "tEXt")
+        {
+            string val = Encoding.UTF8.GetString(data, nul + 1, data.Length - (nul + 1)).Trim('\0', ' ');
+            return (keyword, val);
+        }
+        if (chunkType == "zTXt")
+        {
+            if (nul + 2 >= data.Length || data[nul + 1] != 0)
+            {
+                return (null, null);
+            }
+            string val = DecompressZlibString(data, nul + 2, Encoding.UTF8);
+            return (keyword, val);
+        }
+        // iTXt: keyword\0 compFlag(1) compMethod(1) langTag\0 transKeyword\0 text
+        if (nul + 3 >= data.Length)
+        {
+            return (null, null);
+        }
+        byte compFlag = data[nul + 1];
+        byte compMethod = data[nul + 2];
+        int langEnd = Array.IndexOf(data, (byte)0, nul + 3);
+        if (langEnd < 0 || langEnd + 1 >= data.Length)
+        {
+            return (null, null);
+        }
+        int transEnd = Array.IndexOf(data, (byte)0, langEnd + 1);
+        if (transEnd < 0 || transEnd + 1 > data.Length)
+        {
+            return (null, null);
+        }
+        int textStart = transEnd + 1;
+        if (textStart >= data.Length)
+        {
+            return (null, null);
+        }
+        string iText = compFlag == 1 && compMethod == 0
+            ? DecompressZlibString(data, textStart, Encoding.UTF8)
+            : Encoding.UTF8.GetString(data, textStart, data.Length - textStart).Trim('\0', ' ');
+        return (keyword, iText);
+    }
+
+    private static string DecompressZlibString(byte[] data, int offset, Encoding enc)
+    {
+        try
+        {
+            using MemoryStream src = new(data, offset, data.Length - offset);
+            using ZLibStream zs = new(src, CompressionMode.Decompress);
+            using MemoryStream dst = new();
+            zs.CopyTo(dst);
+            return enc.GetString(dst.ToArray()).Trim('\0', ' ');
+        }
+        catch (Exception)
+        {
+            return null;
+        }
+    }
+
+    private static bool TryReadWebpFast(FileStream fs, ExtractedMediaMetadata result, Dictionary<string, string> exifTags, StringBuilder searchBuilder, out string primaryMeta)
+    {
+        primaryMeta = null;
+        byte[] riff = new byte[12];
+        if (fs.Read(riff, 0, 12) < 12 || Encoding.ASCII.GetString(riff, 0, 4) != "RIFF" || Encoding.ASCII.GetString(riff, 8, 4) != "WEBP")
+        {
+            return false;
+        }
+        byte[] hdr = new byte[8];
+        long fileLen = fs.Length;
+        while (fs.Position + 8 <= fileLen)
+        {
+            if (fs.Read(hdr, 0, 8) < 8)
+            {
+                break;
+            }
+            string fourcc = Encoding.Latin1.GetString(hdr, 0, 4);
+            uint size = BinaryPrimitives.ReadUInt32LittleEndian(hdr.AsSpan(4, 4));
+            if (fs.Position + size > fileLen)
+            {
+                break;
+            }
+            long padded = size + (size & 1u);
+            long nextPos = Math.Min(fileLen, fs.Position + padded);
+            if (fourcc == "VP8X" && size >= 10 && result.Width <= 0)
+            {
+                byte[] buf = new byte[10];
+                if (fs.Read(buf, 0, 10) == 10)
+                {
+                    result.Width = 1 + (buf[4] | (buf[5] << 8) | (buf[6] << 16));
+                    result.Height = 1 + (buf[7] | (buf[8] << 8) | (buf[9] << 16));
+                    exifTags["Dimensions"] = $"{result.Width}x{result.Height}";
+                }
+            }
+            else if (fourcc == "VP8 " && size >= 10 && result.Width <= 0)
+            {
+                byte[] buf = new byte[10];
+                if (fs.Read(buf, 0, 10) == 10 && buf[3] == 0x9D && buf[4] == 0x01 && buf[5] == 0x2A)
+                {
+                    result.Width = BinaryPrimitives.ReadUInt16LittleEndian(buf.AsSpan(6, 2)) & 0x3FFF;
+                    result.Height = BinaryPrimitives.ReadUInt16LittleEndian(buf.AsSpan(8, 2)) & 0x3FFF;
+                    exifTags["Dimensions"] = $"{result.Width}x{result.Height}";
+                }
+            }
+            else if (fourcc == "VP8L" && size >= 5 && result.Width <= 0)
+            {
+                byte[] buf = new byte[5];
+                if (fs.Read(buf, 0, 5) == 5 && buf[0] == 0x2F)
+                {
+                    uint bits = BinaryPrimitives.ReadUInt32LittleEndian(buf.AsSpan(1, 4));
+                    result.Width = (int)(bits & 0x3FFF) + 1;
+                    result.Height = (int)((bits >> 14) & 0x3FFF) + 1;
+                    exifTags["Dimensions"] = $"{result.Width}x{result.Height}";
+                }
+            }
+            else if (fourcc == "EXIF" && size >= 4 && size <= 8 * 1024 * 1024)
+            {
+                byte[] buf = new byte[size];
+                if (fs.Read(buf, 0, buf.Length) == buf.Length)
+                {
+                    primaryMeta ??= ReadExifBytes(buf, exifTags, searchBuilder);
+                }
+            }
+            else if (fourcc == "XMP " && size > 0 && size <= 8 * 1024 * 1024)
+            {
+                byte[] buf = new byte[size];
+                if (fs.Read(buf, 0, buf.Length) == buf.Length)
+                {
+                    ReadXmpBytes(buf, exifTags, searchBuilder);
+                }
+            }
+            fs.Position = nextPos;
+        }
+        return result.Width > 0 && result.Height > 0;
+    }
+
+    private static bool TryReadJpegFast(FileStream fs, ExtractedMediaMetadata result, Dictionary<string, string> exifTags, StringBuilder searchBuilder, out string primaryMeta)
+    {
+        primaryMeta = null;
+        int b0 = fs.ReadByte();
+        int b1 = fs.ReadByte();
+        if (b0 != 0xFF || b1 != 0xD8)
+        {
+            return false;
+        }
+        long fileLen = fs.Length;
+        byte[] lenBuf = new byte[2];
+        while (fs.Position < fileLen)
+        {
+            int c = fs.ReadByte();
+            while (c != -1 && c != 0xFF)
+            {
+                c = fs.ReadByte();
+            }
+            while (c == 0xFF)
+            {
+                c = fs.ReadByte();
+            }
+            if (c == -1 || c == 0xD9 || c == 0xDA) // EOI or SOS
+            {
+                break;
+            }
+            if (c == 0x00 || c == 0x01 || (c >= 0xD0 && c <= 0xD7))
+            {
+                continue;
+            }
+            if (fs.Read(lenBuf, 0, 2) < 2)
+            {
+                break;
+            }
+            int segLen = BinaryPrimitives.ReadUInt16BigEndian(lenBuf);
+            if (segLen < 2)
+            {
+                break;
+            }
+            int payloadLen = segLen - 2;
+            long segEnd = fs.Position + payloadLen;
+            if (segEnd > fileLen)
+            {
+                break;
+            }
+            bool isSof = (c >= 0xC0 && c <= 0xC3) || (c >= 0xC5 && c <= 0xC7) || (c >= 0xC9 && c <= 0xCB) || (c >= 0xCD && c <= 0xCF);
+            if (isSof && payloadLen >= 5 && result.Width <= 0)
+            {
+                byte[] sof = new byte[5];
+                if (fs.Read(sof, 0, 5) == 5)
+                {
+                    result.Height = BinaryPrimitives.ReadUInt16BigEndian(sof.AsSpan(1, 2));
+                    result.Width = BinaryPrimitives.ReadUInt16BigEndian(sof.AsSpan(3, 2));
+                    if (result.Width > 0 && result.Height > 0)
+                    {
+                        exifTags["Dimensions"] = $"{result.Width}x{result.Height}";
+                    }
+                }
+            }
+            else if (c == 0xE1 && payloadLen > 6 && payloadLen <= 8 * 1024 * 1024)
+            {
+                byte[] app1 = new byte[payloadLen];
+                if (fs.Read(app1, 0, app1.Length) == app1.Length)
+                {
+                    if (app1[0] == 'E' && app1[1] == 'x' && app1[2] == 'i' && app1[3] == 'f' && app1[4] == 0 && app1[5] == 0)
+                    {
+                        primaryMeta ??= ReadExifBytes(app1[6..], exifTags, searchBuilder);
+                    }
+                    else if (Encoding.ASCII.GetString(app1, 0, Math.Min(29, app1.Length)) == "http://ns.adobe.com/xap/1.0/\0")
+                    {
+                        ReadXmpBytes(app1[29..], exifTags, searchBuilder);
+                    }
+                }
+            }
+            else if (c == 0xED && payloadLen > 14 && payloadLen <= 4 * 1024 * 1024)
+            {
+                byte[] app13 = new byte[payloadLen];
+                if (fs.Read(app13, 0, app13.Length) == app13.Length && Encoding.ASCII.GetString(app13, 0, 14) == "Photoshop 3.0\0")
+                {
+                    try { ReadIptcProfile(new IptcProfile(app13), exifTags, searchBuilder); } catch (Exception) { }
+                }
+            }
+            else if (c == 0xFE && payloadLen > 0 && payloadLen <= 1024 * 1024)
+            {
+                byte[] com = new byte[payloadLen];
+                if (fs.Read(com, 0, com.Length) == com.Length)
+                {
+                    string comment = Encoding.UTF8.GetString(com).Trim('\0', ' ');
+                    if (!string.IsNullOrWhiteSpace(comment))
+                    {
+                        AddTag(exifTags, searchBuilder, "Comment", comment);
+                        primaryMeta ??= comment;
+                    }
+                }
+            }
+            fs.Position = segEnd;
+        }
+        return result.Width > 0 && result.Height > 0;
+    }
+
     private static string ReadImageMetadata(MagickImage img, Dictionary<string, string> exifTags, StringBuilder searchBuilder)
     {
         string primarySwarmMeta = null;
-        string comfyPromptChunk = null;
-        string comfyWorkflowChunk = null;
-        Dictionary<string, string> extraPngChunks = new(StringComparer.OrdinalIgnoreCase);
+        Dictionary<string, string> pngChunks = new(StringComparer.OrdinalIgnoreCase);
 
         // 1. PNG Text Chunks & GIF Comments via ImageMagick attributes
         foreach (string rawAttr in img.AttributeNames)
@@ -288,120 +758,20 @@ public static class ExifMetadataExtractor
                 continue;
             }
             string kw = attrLower.StartsWith("png:", StringComparison.Ordinal) ? rawAttr[4..].Trim() : rawAttr.Trim();
-            if (kw.Equals("parameters", StringComparison.OrdinalIgnoreCase))
-            {
-                primarySwarmMeta ??= val;
-            }
-            else if (kw.Equals("prompt", StringComparison.OrdinalIgnoreCase))
-            {
-                comfyPromptChunk ??= val;
-            }
-            else if (kw.Equals("workflow", StringComparison.OrdinalIgnoreCase))
-            {
-                comfyWorkflowChunk ??= val;
-            }
-            else
-            {
-                extraPngChunks[kw] = val;
-            }
+            pngChunks[kw] = val;
             AddTag(exifTags, searchBuilder, $"PNG:{kw}", val);
         }
 
-        if (primarySwarmMeta is null && (comfyPromptChunk is not null || comfyWorkflowChunk is not null))
-        {
-            if (comfyPromptChunk is not null && comfyWorkflowChunk is not null)
-            {
-                JObject combined = [];
-                try { combined["prompt"] = JToken.Parse(comfyPromptChunk); } catch { combined["prompt"] = comfyPromptChunk; }
-                try { combined["workflow"] = JToken.Parse(comfyWorkflowChunk); } catch { combined["workflow"] = comfyWorkflowChunk; }
-                primarySwarmMeta = combined.ToString(Formatting.None);
-            }
-            else if (comfyPromptChunk is not null)
-            {
-                primarySwarmMeta = comfyPromptChunk;
-            }
-            else
-            {
-                primarySwarmMeta = comfyWorkflowChunk;
-            }
-        }
-        else if (primarySwarmMeta is null && extraPngChunks.Count > 0)
-        {
-            primarySwarmMeta = extraPngChunks.Count == 1 ? extraPngChunks.Values.First() : JsonConvert.SerializeObject(extraPngChunks);
-        }
+        primarySwarmMeta = CombinePngChunks(pngChunks) ?? primarySwarmMeta;
 
         // 2. EXIF Profile
-        IExifProfile exif = img.GetExifProfile();
-        if (exif?.Values is not null)
-        {
-            byte[] profileData = exif.ToByteArray();
-            string exifModel = null;
-            string exifUserComment = null;
-            foreach (IExifValue val in exif.Values)
-            {
-                string tagName = val.Tag.ToString();
-                string strVal = FormatExifValue(val, profileData);
-                if (string.IsNullOrWhiteSpace(strVal))
-                {
-                    continue;
-                }
-                if (val.Tag == ExifTag.Model)
-                {
-                    exifModel = strVal;
-                }
-                else if (val.Tag == ExifTag.UserComment)
-                {
-                    exifUserComment = strVal;
-                }
-                AddTag(exifTags, searchBuilder, tagName, strVal);
-            }
-            primarySwarmMeta ??= exifUserComment ?? exifModel;
-        }
+        primarySwarmMeta ??= ReadExifProfile(img.GetExifProfile(), exifTags, searchBuilder);
 
         // 3. IPTC Profile
-        IIptcProfile iptc = img.GetIptcProfile();
-        if (iptc?.Values is not null)
-        {
-            Dictionary<string, List<string>> grouped = new(StringComparer.OrdinalIgnoreCase);
-            foreach (IIptcValue item in iptc.Values)
-            {
-                if (string.IsNullOrWhiteSpace(item.Value))
-                {
-                    continue;
-                }
-                string key = $"IPTC:{item.Tag}";
-                if (!grouped.TryGetValue(key, out List<string> list))
-                {
-                    list = [];
-                    grouped[key] = list;
-                }
-                list.Add(item.Value.Trim());
-            }
-            foreach ((string key, List<string> list) in grouped)
-            {
-                AddTag(exifTags, searchBuilder, key, string.Join(", ", list));
-            }
-        }
+        ReadIptcProfile(img.GetIptcProfile(), exifTags, searchBuilder);
 
         // 4. XMP Profile
-        byte[] xmpBytes = img.GetXmpProfile()?.ToByteArray() ?? img.GetProfile("xmp")?.ToByteArray();
-        if (xmpBytes is not null && xmpBytes.Length > 0 && xmpBytes.Length <= 512 * 1024)
-        {
-            try
-            {
-                string xml = Encoding.UTF8.GetString(xmpBytes).Trim('\0', ' ', '\r', '\n');
-                if (!string.IsNullOrWhiteSpace(xml))
-                {
-                    string textOnly = WhitespaceRegex.Replace(XmlTagRegex.Replace(xml, " "), " ").Trim();
-                    if (!string.IsNullOrWhiteSpace(textOnly))
-                    {
-                        AddTag(exifTags, searchBuilder, "XMP", textOnly);
-                    }
-                    searchBuilder.Append(xml.ToLowerFast()).Append(' ');
-                }
-            }
-            catch (Exception) { }
-        }
+        ReadXmpBytes(img.GetXmpProfile()?.ToByteArray() ?? img.GetProfile("xmp")?.ToByteArray(), exifTags, searchBuilder);
 
         return primarySwarmMeta;
     }

@@ -37,7 +37,7 @@ public class FastImageHistoryExtension : Extension
 
     public override void OnInit()
     {
-        Logs.Info("[FastImageHistory] Initialized (build v9).");
+        Logs.Info("[FastImageHistory] Initialized (build v10).");
         API.RegisterAPICall(FastHistoryList, false, Permissions.ViewImageHistory);
         API.RegisterAPICall(FastHistoryStatus, false, Permissions.ViewImageHistory);
         API.RegisterAPICall(FastHistoryRescan, false, Permissions.ViewImageHistory);

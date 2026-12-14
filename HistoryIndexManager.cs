@@ -44,12 +44,12 @@ public class IndexedImageRecord
     public bool MetadataIndexed { get; set; } = true;
     public int ExtractorVersion { get; set; } = 1;
 
-    public const int CurrentExtractorVersion = 9;
+    public const int CurrentExtractorVersion = 10;
 
     [BsonIgnore]
     public string CurrentStamp => $"{FileTimeUtc}_{FileSize}";
 
-    public bool NeedsReextraction() => !MetadataIndexed || (ExtractorVersion < CurrentExtractorVersion && (MediaKind == "video" || string.IsNullOrWhiteSpace(RawMetadata)));
+    public bool NeedsReextraction() => !MetadataIndexed || (ExtractorVersion < CurrentExtractorVersion && (MediaKind == "video" || string.IsNullOrWhiteSpace(RawMetadata) || string.IsNullOrWhiteSpace(ExifTagsJson) || ExifTagsJson == "{}" || !ExifTagsJson.Contains(',')));
 
     public string GetMetadataForClient()
     {
