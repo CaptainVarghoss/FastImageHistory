@@ -1234,6 +1234,134 @@ public class RootHistoryIndex : IDisposable
         return _entries.TryGetValue(relPath, out record);
     }
 
+    public List<string> GetAllFoldersList()
+    {
+        lock (_folderLock)
+        {
+            return [.. _folders.OrderBy(f => f, StringComparer.OrdinalIgnoreCase)];
+        }
+    }
+
+    private static readonly string[] MoveCompanionExtensions = [".swarm.json", ".json", ".txt", ".metadata.js", ".swarmpreview.jpg", ".swarmpreview.webp"];
+
+    public async Task<(bool Ok, string NewRel, string Error)> MoveFileAsync(string rawSrcRel, string rawTargetFolder)
+    {
+        string cleanSrcRel = Uri.UnescapeDataString((rawSrcRel ?? "").Before('?')).Replace('\\', '/').Trim('/');
+        if (string.IsNullOrEmpty(cleanSrcRel))
+        {
+            return (false, null, "Missing source path.");
+        }
+        (string checkedSrc, string consoleErr, string userErr) = WebServer.CheckFilePath(RootPath, cleanSrcRel);
+        if (consoleErr is not null)
+        {
+            Logs.Warning($"[FastImageHistory] Move rejected source '{cleanSrcRel}': {consoleErr}");
+            return (false, null, userErr);
+        }
+        cleanSrcRel = checkedSrc.Replace('\\', '/').Trim('/');
+
+        string cleanTargetFolder = (rawTargetFolder ?? "").Replace('\\', '/').Trim('/');
+        if (!string.IsNullOrEmpty(cleanTargetFolder))
+        {
+            (string checkedTarget, string targetConsoleErr, string targetUserErr) = WebServer.CheckFilePath(RootPath, $"{cleanTargetFolder}/placeholder.tmp");
+            if (targetConsoleErr is not null)
+            {
+                Logs.Warning($"[FastImageHistory] Move rejected target folder '{cleanTargetFolder}': {targetConsoleErr}");
+                return (false, null, targetUserErr);
+            }
+            cleanTargetFolder = checkedTarget.Replace('\\', '/').BeforeLast('/').Trim('/');
+        }
+
+        string srcAbs = ResolveAbsolutePath(cleanSrcRel);
+        if (!File.Exists(srcAbs))
+        {
+            return (false, null, $"File '{cleanSrcRel}' does not exist.");
+        }
+
+        string fileName = Path.GetFileName(srcAbs);
+        string destRel = string.IsNullOrEmpty(cleanTargetFolder) ? fileName : $"{cleanTargetFolder}/{fileName}";
+        if (cleanSrcRel.Equals(destRel, StringComparison.Ordinal))
+        {
+            return (false, cleanSrcRel, null);
+        }
+
+        string destDirAbs = string.IsNullOrEmpty(cleanTargetFolder) ? RootPath : ResolveAbsolutePath(cleanTargetFolder);
+        Directory.CreateDirectory(destDirAbs);
+
+        string destAbs = ResolveAbsolutePath(destRel);
+        if (File.Exists(destAbs))
+        {
+            string stem = Path.GetFileNameWithoutExtension(fileName);
+            string ext = Path.GetExtension(fileName);
+            int suffix = 1;
+            while (File.Exists(destAbs))
+            {
+                string uniqueName = $"{stem}_{suffix}{ext}";
+                destRel = string.IsNullOrEmpty(cleanTargetFolder) ? uniqueName : $"{cleanTargetFolder}/{uniqueName}";
+                destAbs = ResolveAbsolutePath(destRel);
+                suffix++;
+            }
+        }
+
+        try
+        {
+            File.Move(srcAbs, destAbs);
+            string srcBase = srcAbs.BeforeLast('.');
+            string destBase = destAbs.BeforeLast('.');
+            foreach (string sideExt in MoveCompanionExtensions)
+            {
+                string srcSide = srcBase + sideExt;
+                if (File.Exists(srcSide))
+                {
+                    string destSide = destBase + sideExt;
+                    if (!File.Exists(destSide))
+                    {
+                        File.Move(srcSide, destSide);
+                    }
+                }
+            }
+            string altFullSideSrc = srcAbs + ".swarm.json";
+            if (File.Exists(altFullSideSrc))
+            {
+                string altFullSideDest = destAbs + ".swarm.json";
+                if (!File.Exists(altFullSideDest))
+                {
+                    File.Move(altFullSideSrc, altFullSideDest);
+                }
+            }
+        }
+        catch (Exception ex)
+        {
+            return (false, null, $"Failed moving '{cleanSrcRel}': {ex.Message}");
+        }
+
+        _entries.TryRemove(cleanSrcRel, out _);
+        Thumbnails.DeleteThumb(cleanSrcRel);
+
+        IndexedImageRecord rec = await BuildRecordSafeAsync(destAbs, destRel);
+        bool foldersChanged = false;
+        List<IndexedImageRecord> toUpsert = [];
+        if (rec is not null)
+        {
+            foldersChanged = AddFolderAndCheckNew(rec.Folder);
+            _entries[rec.RelPath] = rec;
+            toUpsert.Add(rec);
+        }
+        CommitDbBatch(toUpsert, [cleanSrcRel]);
+
+        long seq = Interlocked.Increment(ref _changeSeq);
+        BroadcastNotice(new HistoryChangeNotice
+        {
+            Type = "delta",
+            Seq = seq,
+            TotalIndexed = _entries.Count,
+            FoldersChanged = foldersChanged,
+            Added = rec is not null ? [rec.ToListJson()] : null,
+            Removed = [cleanSrcRel]
+        });
+
+        return (true, destRel, null);
+    }
+
     public void UpdateThumbStamp(string relPath, string stamp)
     {
         if (_entries.TryGetValue(relPath, out IndexedImageRecord rec))

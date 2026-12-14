@@ -127,6 +127,7 @@ class FastHistoryBrowser {
         }
         this.buildShell();
         this.setupObservers();
+        this.setupHotkeys();
         this.connectWebSocket();
 
         let tabLink = document.getElementById('fasthistorytabclickable');
@@ -984,6 +985,15 @@ class FastHistoryBrowser {
         this.lastAnchorRelPath = rec.src;
         lastHistoryImage = fullSrc;
         lastHistoryImageDiv = div;
+        if (div && typeof div.scrollIntoView == 'function') {
+            div.scrollIntoView({ block: 'nearest', inline: 'nearest' });
+        }
+        if (this.hasMore && !this.isLoadingPage) {
+            let idx = this.files.indexOf(rec);
+            if (idx != -1 && idx >= this.files.length - 15) {
+                this.loadMore();
+            }
+        }
         let interpretedExisting = rec.metadata ? interpretMetadata(rec.metadata) : null;
         let needsExifFetch = !this.hasRealMetadata(rec.metadata) || (rec.kind == 'video' && !interpretedExisting);
         let curImg = currentImageHelper.getCurrentImage();
@@ -1050,6 +1060,13 @@ class FastHistoryBrowser {
             title: 'View full EXIF, PNG chunks, XMP, and SwarmUI metadata for this image.',
             action: () => this.openExifModal(rec.src)
         });
+        if (typeof permissions == 'undefined' || permissions.hasPermission('user_delete_image')) {
+            popoverButtons.push({
+                key: 'Move...',
+                title: 'Move this file to another folder (M)',
+                action: () => this.openMoveModal([rec])
+            });
+        }
 
         for (let b of coreButtons) {
             if (b.multi_only || b.label == 'Inspect EXIF') {
@@ -1357,7 +1374,7 @@ class FastHistoryBrowser {
 
         let actions = ['Enable Starred', 'Disable Starred'];
         if (permissions.hasPermission('user_delete_image')) {
-            actions.push('Delete');
+            actions.push('Delete', 'Move');
         }
         if (selectedFiles.length == 2) {
             actions.push('Compare');
@@ -1396,14 +1413,11 @@ class FastHistoryBrowser {
             return;
         }
         if (label == 'Delete') {
-            if (!uiImprover.lastShift && getUserSetting('ui.checkifsurebeforedelete', true) && !confirm(`Delete ${selectedFiles.length} selected items?`)) {
-                return;
-            }
-            for (let rec of selectedFiles) {
-                let div = this.contentDiv.querySelector(`[data-name="${CSS.escape(rec.src)}"]`);
-                this.deleteSingleItem(rec, div, true);
-            }
-            this.setMultiSelectActive(false);
+            this.deleteSelectedItems(selectedFiles);
+            return;
+        }
+        if (label == 'Move') {
+            this.openMoveModal(selectedFiles);
             return;
         }
         if (label == 'Enable Starred' || label == 'Disable Starred') {
@@ -1723,6 +1737,303 @@ class FastHistoryBrowser {
                 this.loadReset(true);
             }
         }, 2000);
+    }
+
+    setupHotkeys() {
+        window.addEventListener('keydown', (e) => this.handleKeyDown(e));
+    }
+
+    isTextEntryElement(el) {
+        if (!el) {
+            return false;
+        }
+        let tag = el.tagName;
+        return tag == 'INPUT' || tag == 'TEXTAREA' || tag == 'SELECT' || tag == 'OPTION' || !!el.isContentEditable;
+    }
+
+    getActiveTileDiv() {
+        if (typeof lastHistoryImageDiv != 'undefined' && lastHistoryImageDiv && this.contentDiv && this.contentDiv.contains(lastHistoryImageDiv)) {
+            return lastHistoryImageDiv;
+        }
+        if (this.contentDiv) {
+            return this.contentDiv.querySelector('.image-block-current');
+        }
+        return null;
+    }
+
+    getActiveItemAndDiv() {
+        let div = this.getActiveTileDiv();
+        if (!div || !div.dataset || !div.dataset.name) {
+            return null;
+        }
+        let rec = this.files.find(f => f.src == div.dataset.name);
+        return rec ? { rec, div } : null;
+    }
+
+    deleteSelectedItems(selectedFiles, bypassConfirm = false) {
+        if (!selectedFiles || selectedFiles.length == 0) {
+            return;
+        }
+        if (!bypassConfirm && !uiImprover.lastShift && getUserSetting('ui.checkifsurebeforedelete', true) && !confirm(`Delete ${selectedFiles.length} selected items?`)) {
+            return;
+        }
+        for (let rec of selectedFiles) {
+            let div = this.contentDiv ? this.contentDiv.querySelector(`[data-name="${CSS.escape(rec.src)}"]`) : null;
+            this.deleteSingleItem(rec, div, true);
+        }
+        this.setMultiSelectActive(false);
+    }
+
+    handleKeyDown(kbevent) {
+        let openBackdrop = document.querySelector('.fh-exif-modal-backdrop');
+        if (openBackdrop) {
+            if (kbevent.key == 'Escape') {
+                openBackdrop.remove();
+                kbevent.preventDefault();
+                kbevent.stopPropagation();
+            }
+            return;
+        }
+        if (this.isTextEntryElement(kbevent.target) || this.isTextEntryElement(document.activeElement)) {
+            return;
+        }
+
+        let tabPane = document.getElementById('Fast-History-Tab');
+        let isTabVisible = !!(tabPane && tabPane.classList.contains('active') && isVisible(tabPane));
+        let activeInFh = !!(this.container && document.activeElement && this.container.contains(document.activeElement));
+        let curHistoryInFh = !!(typeof lastHistoryImageDiv != 'undefined' && lastHistoryImageDiv && this.contentDiv && this.contentDiv.contains(lastHistoryImageDiv));
+        let isFullViewOpen = typeof imageFullView != 'undefined' && imageFullView.isOpen();
+
+        let inFhContext = curHistoryInFh || activeInFh || (isTabVisible && isFullViewOpen && currentImageHelper.getCurrentImage()?.dataset?.batch_id == 'history');
+        if (!inFhContext && !(isTabVisible && document.activeElement?.tagName == 'BODY' && !currentImageHelper.getCurrentImage())) {
+            return;
+        }
+
+        if (activeInFh && !isFullViewOpen && (kbevent.key == 'ArrowLeft' || kbevent.key == 'ArrowUp' || kbevent.key == 'ArrowRight' || kbevent.key == 'ArrowDown')) {
+            kbevent.preventDefault();
+            kbevent.stopPropagation();
+            let isNext = kbevent.key == 'ArrowRight' || kbevent.key == 'ArrowDown';
+            if (curHistoryInFh) {
+                shiftToNextImagePreview(isNext, false, true);
+            }
+            else if (this.contentDiv) {
+                let firstTile = this.contentDiv.querySelector('.image-block, .model-block');
+                let target = firstTile?.querySelector('.image-block-img-inner, .browser-list-entry-text, .browser-details-list-entry-text');
+                if (target) {
+                    target.click();
+                }
+            }
+            return;
+        }
+
+        if (kbevent.ctrlKey || kbevent.altKey || kbevent.metaKey) {
+            return;
+        }
+
+        if (kbevent.code == 'Space' || kbevent.key == ' ') {
+            kbevent.preventDefault();
+            kbevent.stopPropagation();
+            if (isFullViewOpen) {
+                imageFullView.close();
+            }
+            else {
+                let div = this.getActiveTileDiv();
+                if (!div && isTabVisible && this.contentDiv) {
+                    div = this.contentDiv.querySelector('.image-block, .model-block');
+                }
+                if (div && div.dataset && div.dataset.src) {
+                    imageFullView.showImage(div.dataset.src, div.dataset.metadata || '', div.dataset.batch_id || 'history');
+                }
+            }
+            return;
+        }
+
+        if (kbevent.key == 'Delete') {
+            if (typeof permissions != 'undefined' && !permissions.hasPermission('user_delete_image')) {
+                return;
+            }
+            kbevent.preventDefault();
+            kbevent.stopPropagation();
+            if (this.multiSelectActive && this.selectedNames.size > 0) {
+                this.deleteSelectedItems(this.files.filter(f => this.selectedNames.has(f.src)), !!kbevent.shiftKey);
+            }
+            else {
+                let active = this.getActiveItemAndDiv();
+                if (active) {
+                    this.deleteSingleItem(active.rec, active.div, !!kbevent.shiftKey);
+                }
+            }
+            return;
+        }
+
+        if (kbevent.key == 'm' || kbevent.key == 'M') {
+            if (typeof permissions != 'undefined' && !permissions.hasPermission('user_delete_image')) {
+                return;
+            }
+            let targets = (this.multiSelectActive && this.selectedNames.size > 0)
+                ? this.files.filter(f => this.selectedNames.has(f.src))
+                : [];
+            if (targets.length == 0) {
+                let active = this.getActiveItemAndDiv();
+                if (active) {
+                    targets = [active.rec];
+                }
+            }
+            if (targets.length == 0) {
+                return;
+            }
+            kbevent.preventDefault();
+            kbevent.stopPropagation();
+            this.openMoveModal(targets);
+        }
+    }
+
+    openMoveModal(items) {
+        if (!items || items.length == 0) {
+            return;
+        }
+        let existingBackdrop = document.querySelector('.fh-exif-modal-backdrop');
+        if (existingBackdrop) {
+            existingBackdrop.remove();
+        }
+
+        let backdrop = createDiv(null, 'fh-exif-modal-backdrop');
+        let modal = createDiv(null, 'modal-content fh-move-modal');
+        let header = createDiv(null, 'modal-header');
+        header.innerHTML = `<h5 class="modal-title">Move ${items.length} ${items.length == 1 ? 'File' : 'Files'}</h5><button class="basic-button" type="button">Cancel</button>`;
+        let body = createDiv(null, 'modal-body');
+
+        let inputRow = createDiv(null, 'fh-move-input-row');
+        let destInput = document.createElement('input');
+        destInput.type = 'text';
+        destInput.value = this.folder || '';
+        destInput.placeholder = 'Destination folder (empty = Root, or pick/type subfolder)...';
+        let moveBtn = document.createElement('button');
+        moveBtn.type = 'button';
+        moveBtn.className = 'basic-button';
+        moveBtn.innerText = 'Move Here';
+        inputRow.appendChild(destInput);
+        inputRow.appendChild(moveBtn);
+
+        let listDiv = createDiv(null, 'fh-move-folder-list');
+        let allFolders = [''];
+        let knownSorted = [...this.knownFolders].sort((a, b) => a.toLowerCase().localeCompare(b.toLowerCase()));
+        for (let f of knownSorted) {
+            if (f) {
+                allFolders.push(f);
+            }
+        }
+
+        let close = () => backdrop.remove();
+        let submit = (folderVal) => {
+            let targetFolder = (folderVal ?? destInput.value).replace(/^\/+|\/+$/g, '').trim();
+            close();
+            this.executeMoveFiles(items, targetFolder);
+        };
+
+        let renderFolderList = (filterText) => {
+            listDiv.innerHTML = '';
+            let q = (filterText || '').trim().toLowerCase();
+            let currentDest = destInput.value.replace(/^\/+|\/+$/g, '');
+            for (let f of allFolders) {
+                let label = f || 'Root';
+                if (q && !label.toLowerCase().includes(q)) {
+                    continue;
+                }
+                let row = createDiv(null, 'fh-move-folder-item');
+                if (f == currentDest) {
+                    row.classList.add('fh-move-folder-item-selected');
+                }
+                let depth = f ? f.split('/').length : 0;
+                row.style.paddingLeft = `${0.6 + depth * 0.9}rem`;
+                row.innerText = f ? f.split('/').pop() : 'Root';
+                row.title = f || 'Root';
+                if (f) {
+                    let pathHint = createSpan(null, 'browser-header-count');
+                    pathHint.innerText = `(${f})`;
+                    row.appendChild(pathHint);
+                }
+                row.addEventListener('click', () => {
+                    destInput.value = f;
+                    for (let other of listDiv.querySelectorAll('.fh-move-folder-item-selected')) {
+                        other.classList.remove('fh-move-folder-item-selected');
+                    }
+                    row.classList.add('fh-move-folder-item-selected');
+                });
+                row.addEventListener('dblclick', () => submit(f));
+                listDiv.appendChild(row);
+            }
+        };
+
+        renderFolderList('');
+        destInput.addEventListener('input', () => renderFolderList(destInput.value));
+        destInput.addEventListener('keydown', (e) => {
+            if (e.key == 'Enter') {
+                e.preventDefault();
+                submit();
+            }
+            else if (e.key == 'Escape') {
+                e.preventDefault();
+                close();
+            }
+        });
+        moveBtn.addEventListener('click', () => submit());
+        header.querySelector('button').addEventListener('click', close);
+        backdrop.addEventListener('click', (e) => {
+            if (e.target == backdrop) {
+                close();
+            }
+        });
+
+        body.appendChild(inputRow);
+        body.appendChild(listDiv);
+        modal.appendChild(header);
+        modal.appendChild(body);
+        backdrop.appendChild(modal);
+        document.body.appendChild(backdrop);
+        destInput.focus();
+        destInput.select();
+    }
+
+    executeMoveFiles(items, targetFolder) {
+        let paths = items.map(r => r.src);
+        let curImg = currentImageHelper.getCurrentImage();
+        let curSrc = curImg ? curImg.dataset.src : null;
+        let movingCurrent = !!(curSrc && items.some(r => this.getFullMediaUrl(r.src) == curSrc));
+        if (movingCurrent && !this.matchesCurrentFolderAndDepth(targetFolder)) {
+            let deleteBehavior = getUserSetting('ui.deleteimagebehavior', 'next');
+            let shifted = deleteBehavior == 'nothing' ? false : shiftToNextImagePreview(deleteBehavior == 'next', imageFullView.isOpen());
+            if (!shifted && imageFullView.isOpen()) {
+                imageFullView.close();
+            }
+        }
+        genericRequest('FastHistoryMoveFiles', { 'paths': paths, 'targetFolder': targetFolder }, data => {
+            if (data.error) {
+                showError(data.error);
+                return;
+            }
+            if (data.errors && data.errors.length > 0) {
+                showError(data.errors.join('\n'));
+            }
+            if (data.allFolders) {
+                this.knownFolders = new Set(data.allFolders);
+                this.renderFolderTree();
+            }
+            let movedList = data.moved || [];
+            if (movedList.length > 0) {
+                for (let entry of movedList) {
+                    if (!this.matchesCurrentFolderAndDepth(targetFolder)) {
+                        this.removeItemFromView(entry.from);
+                    }
+                }
+                if (this.multiSelectActive) {
+                    this.setMultiSelectActive(false);
+                }
+                if (typeof doNoticePopover == 'function') {
+                    doNoticePopover(`Moved ${movedList.length} ${movedList.length == 1 ? 'file' : 'files'}`, 'notice-pop-green');
+                }
+            }
+        });
     }
 }
 

@@ -43,6 +43,7 @@ public class FastImageHistoryExtension : Extension
         API.RegisterAPICall(FastHistoryRescan, false, Permissions.ViewImageHistory);
         API.RegisterAPICall(FastHistoryPrewarmThumbs, false, Permissions.ViewImageHistory);
         API.RegisterAPICall(FastHistoryGetExif, false, Permissions.ViewImageHistory);
+        API.RegisterAPICall(FastHistoryMoveFiles, true, Permissions.UserDeleteImage);
     }
 
     public override void OnPreLaunch()
@@ -197,6 +198,37 @@ public class FastImageHistoryExtension : Extension
             ["cfgScale"] = rec.CfgScale,
             ["rawMetadata"] = clientMeta,
             ["exifTags"] = parsedTags
+        };
+    }
+
+    /// <summary>Moves one or more indexed media files and their companion sidecars to a target folder.</summary>
+    public static async Task<JObject> FastHistoryMoveFiles(Session session, string[] paths, string targetFolder = "")
+    {
+        if (paths is null || paths.Length == 0)
+        {
+            return new JObject { ["error"] = "No file paths provided." };
+        }
+        RootHistoryIndex index = HistoryIndexManager.GetOrCreateForUser(session.User);
+        JArray moved = [];
+        JArray errors = [];
+        foreach (string p in paths)
+        {
+            (bool ok, string newRel, string err) = await index.MoveFileAsync(p, targetFolder);
+            if (ok)
+            {
+                moved.Add(new JObject { ["from"] = p, ["to"] = newRel });
+            }
+            else if (!string.IsNullOrEmpty(err))
+            {
+                errors.Add(err);
+            }
+        }
+        return new JObject
+        {
+            ["moved"] = moved,
+            ["errors"] = errors,
+            ["targetFolder"] = (targetFolder ?? "").Replace('\\', '/').Trim('/'),
+            ["allFolders"] = new JArray(index.GetAllFoldersList())
         };
     }
 

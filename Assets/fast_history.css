@@ -222,3 +222,59 @@
     padding: 0.05rem 0.25rem;
     border-radius: 0.2rem;
 }
+
+.fh-move-modal {
+    width: min(34rem, 95vw);
+    max-height: 80vh;
+    display: flex;
+    flex-direction: column;
+}
+
+.fh-move-input-row {
+    display: flex;
+    gap: 0.4rem;
+    margin-bottom: 0.5rem;
+}
+
+.fh-move-input-row input {
+    flex: 1 1 auto;
+    min-width: 0;
+    background-color: var(--background);
+    color: var(--text);
+    border: 1px solid var(--light-border, var(--border-color));
+    border-radius: 0.25rem;
+    padding: 0.25rem 0.5rem;
+}
+
+.fh-move-folder-list {
+    max-height: 45vh;
+    overflow-y: auto;
+    border: 1px solid var(--light-border, var(--border-color));
+    border-radius: 0.25rem;
+    background-color: var(--background);
+    padding: 0.2rem 0;
+}
+
+.fh-move-folder-item {
+    padding: 0.25rem 0.6rem;
+    cursor: pointer;
+    white-space: nowrap;
+    overflow: hidden;
+    text-overflow: ellipsis;
+}
+
+.fh-move-folder-item:hover {
+    background-color: var(--background-soft);
+    color: var(--emphasis);
+}
+
+.fh-move-folder-item-selected {
+    background-color: var(--emphasis);
+    color: var(--emphasis-text, #fff);
+}
+
+.fh-move-folder-item-selected:hover {
+    background-color: var(--emphasis);
+    color: var(--emphasis-text, #fff);
+}
+
