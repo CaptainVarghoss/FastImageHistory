@@ -42,6 +42,7 @@ class FastHistoryBrowser {
         this.lastSeq = 0;
 
         this.openFolders = new Set(['']);
+        this.expandPathInTree(this.folder);
         this.activeQueryId = 0;
         this.isLoadingPage = false;
         this.everLoaded = false;
@@ -476,9 +477,26 @@ class FastHistoryBrowser {
         }
     }
 
+    expandPathInTree(folderPath) {
+        this.openFolders.add('');
+        if (!folderPath) {
+            return;
+        }
+        let parts = folderPath.split('/');
+        let accum = '';
+        for (let p of parts) {
+            if (!p) {
+                continue;
+            }
+            accum = accum ? `${accum}/${p}` : p;
+            this.openFolders.add(accum);
+        }
+    }
+
     navigate(folder) {
         this.folder = (folder || '').replace(/^\/+|\/+$/g, '');
         localStorage.setItem('fh_folder', this.folder);
+        this.expandPathInTree(this.folder);
         this.clearMultiSelection();
         this.loadReset();
     }
@@ -623,7 +641,6 @@ class FastHistoryBrowser {
             for (let p of parts) {
                 accum = accum ? `${accum}/${p}` : p;
                 this.knownFolders.add(accum);
-                this.openFolders.add(accum);
             }
         }
 
@@ -645,7 +662,7 @@ class FastHistoryBrowser {
             }
         }
 
-        this.buildFolderNodeDom(this.folderTreeDiv, rootNode, 12);
+        this.buildFolderNodeDom(this.folderTreeDiv, rootNode, 16);
         this.folderTreeDiv.scrollTop = scroll;
     }
 
@@ -664,7 +681,9 @@ class FastHistoryBrowser {
         }
 
         span.addEventListener('click', (e) => {
-            if (e.target.dataset.issymbol == 'true' && hasChildren) {
+            let clickedSymbol = e.target.dataset.issymbol == 'true' || !!e.target.closest('[data-issymbol="true"]');
+            if (clickedSymbol && hasChildren) {
+                e.stopPropagation();
                 if (isOpen) {
                     this.openFolders.delete(node.fullPath);
                 }
@@ -674,7 +693,6 @@ class FastHistoryBrowser {
                 this.renderFolderTree();
             }
             else {
-                this.openFolders.add(node.fullPath);
                 this.navigate(node.fullPath);
             }
         });
@@ -684,7 +702,7 @@ class FastHistoryBrowser {
         if (hasChildren && isOpen) {
             let subContainer = createDiv(null, 'browser-folder-tree-part-container');
             for (let child of node.children.values()) {
-                this.buildFolderNodeDom(subContainer, child, offsetPx + 14);
+                this.buildFolderNodeDom(subContainer, child, offsetPx + 16);
             }
             parentDom.appendChild(subContainer);
         }
