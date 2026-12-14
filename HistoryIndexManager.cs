@@ -1257,7 +1257,11 @@ public class RootHistoryIndex : IDisposable
             Logs.Warning($"[FastImageHistory] Move rejected source '{cleanSrcRel}': {consoleErr}");
             return (false, null, userErr);
         }
-        cleanSrcRel = checkedSrc.Replace('\\', '/').Trim('/');
+        cleanSrcRel = Path.GetRelativePath(RootPath, checkedSrc).Replace('\\', '/').Trim('/');
+        if (cleanSrcRel == "." || cleanSrcRel.StartsWith("../", StringComparison.Ordinal))
+        {
+            return (false, null, "Invalid source path.");
+        }
 
         string cleanTargetFolder = (rawTargetFolder ?? "").Replace('\\', '/').Trim('/');
         if (!string.IsNullOrEmpty(cleanTargetFolder))
@@ -1268,7 +1272,16 @@ public class RootHistoryIndex : IDisposable
                 Logs.Warning($"[FastImageHistory] Move rejected target folder '{cleanTargetFolder}': {targetConsoleErr}");
                 return (false, null, targetUserErr);
             }
-            cleanTargetFolder = checkedTarget.Replace('\\', '/').BeforeLast('/').Trim('/');
+            string checkedTargetDir = checkedTarget.Replace('\\', '/').BeforeLast('/');
+            cleanTargetFolder = Path.GetRelativePath(RootPath, checkedTargetDir).Replace('\\', '/').Trim('/');
+            if (cleanTargetFolder == ".")
+            {
+                cleanTargetFolder = "";
+            }
+            else if (cleanTargetFolder.StartsWith("../", StringComparison.Ordinal))
+            {
+                return (false, null, "Invalid destination folder.");
+            }
         }
 
         string srcAbs = ResolveAbsolutePath(cleanSrcRel);
