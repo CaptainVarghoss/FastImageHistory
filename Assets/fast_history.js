@@ -128,6 +128,7 @@ class FastHistoryBrowser {
         this.buildShell();
         this.setupObservers();
         this.setupHotkeys();
+        this.hookCoreHighlight();
         this.connectWebSocket();
 
         let tabLink = document.getElementById('fasthistorytabclickable');
@@ -1037,15 +1038,42 @@ class FastHistoryBrowser {
         }
     }
 
+    hookCoreHighlight() {
+        if (typeof highlightSelectedImage == 'function' && !window._fhHighlightHooked) {
+            window._fhHighlightHooked = true;
+            let origHighlight = highlightSelectedImage;
+            highlightSelectedImage = (src) => {
+                origHighlight(src);
+                this.syncCurrentHighlight(src);
+            };
+        }
+    }
+
     syncCurrentHighlight(activeSrc) {
         if (!this.contentDiv) {
             return;
         }
-        let normActive = getImageFullSrc(activeSrc);
-        for (let el of this.contentDiv.querySelectorAll('.image-block, .model-block')) {
+        let normActive = activeSrc ? getImageFullSrc(activeSrc) : null;
+        let matchedEl = null;
+        for (let el of this.contentDiv.querySelectorAll('[data-name]')) {
             let itemSrc = el.dataset.src || el.dataset.name;
             let normItem = itemSrc ? getImageFullSrc(itemSrc) : null;
-            el.classList.toggle('image-block-current', !!(normActive && normItem == normActive));
+            let isMatch = !!(normActive && normItem == normActive);
+            el.classList.toggle('image-block-current', isMatch);
+            if (el.classList.contains('model-block')) {
+                el.classList.toggle('model-selected', isMatch);
+            }
+            if (isMatch) {
+                matchedEl = el;
+            }
+        }
+        if (matchedEl) {
+            lastHistoryImage = matchedEl.dataset.src;
+            lastHistoryImageDiv = matchedEl;
+        }
+        else if (typeof lastHistoryImageDiv != 'undefined' && lastHistoryImageDiv && this.contentDiv.contains(lastHistoryImageDiv)) {
+            lastHistoryImageDiv = null;
+            lastHistoryImage = null;
         }
     }
 
@@ -1053,6 +1081,10 @@ class FastHistoryBrowser {
         let fullSrc = div.dataset.src;
         let meta = div.dataset.metadata;
         let coreButtons = buttonsForImage(rec.src, fullSrc, meta);
+        let selectedFiles = (this.multiSelectActive && this.selectedNames.size > 1)
+            ? this.files.filter(f => this.selectedNames.has(f.src))
+            : null;
+        let hasMulti = !!(selectedFiles && selectedFiles.length > 1);
         let popoverButtons = [];
 
         popoverButtons.push({
@@ -1062,9 +1094,9 @@ class FastHistoryBrowser {
         });
         if (typeof permissions == 'undefined' || permissions.hasPermission('user_delete_image')) {
             popoverButtons.push({
-                key: 'Move...',
-                title: 'Move this file to another folder (M)',
-                action: () => this.openMoveModal([rec])
+                key: hasMulti ? `Move (${selectedFiles.length})...` : 'Move...',
+                title: hasMulti ? `Move ${selectedFiles.length} selected files to another folder (M)` : 'Move this file to another folder (M)',
+                action: () => this.openMoveModal(hasMulti ? selectedFiles : [rec])
             });
         }
 
@@ -1074,9 +1106,16 @@ class FastHistoryBrowser {
             }
             if (b.label == 'Delete') {
                 popoverButtons.push({
-                    key: 'Delete',
-                    title: b.title,
-                    action: () => this.deleteSingleItem(rec, div)
+                    key: hasMulti ? `Delete (${selectedFiles.length})` : 'Delete',
+                    title: hasMulti ? `Delete ${selectedFiles.length} selected files` : b.title,
+                    action: () => {
+                        if (hasMulti) {
+                            this.deleteSelectedItems(selectedFiles);
+                        }
+                        else {
+                            this.deleteSingleItem(rec, div);
+                        }
+                    }
                 });
                 continue;
             }
@@ -1148,10 +1187,14 @@ class FastHistoryBrowser {
             return;
         }
         let fullSrc = div?.dataset.src || this.getFullMediaUrl(rec.src);
-        let deleteBehavior = getUserSetting('ui.deleteimagebehavior', 'next');
-        let shifted = deleteBehavior == 'nothing' ? false : shiftToNextImagePreview(deleteBehavior == 'next', imageFullView.isOpen());
-        if (!shifted) {
-            imageFullView.close();
+        let curBefore = currentImageHelper.getCurrentImage();
+        let isCurPreview = !!(curBefore && curBefore.dataset.src == fullSrc);
+        if (isCurPreview) {
+            let deleteBehavior = getUserSetting('ui.deleteimagebehavior', 'next');
+            let shifted = deleteBehavior == 'nothing' ? false : shiftToNextImagePreview(deleteBehavior == 'next', imageFullView.isOpen());
+            if (!shifted && imageFullView.isOpen()) {
+                imageFullView.close();
+            }
         }
         genericRequest('DeleteImage', { 'path': rec.src }, () => {
             this.removeItemFromView(rec.src);
@@ -1689,6 +1732,7 @@ class FastHistoryBrowser {
                                 this.contentDiv.appendChild(tile);
                             }
                         }
+                        this.syncCurrentHighlight(typeof currentImgSrc != 'undefined' ? currentImgSrc : null);
                         this.updateCountAndLoadMore();
                         setTimeout(() => this.forceCheckVisibleImages(), 10);
                     }
@@ -1752,11 +1796,14 @@ class FastHistoryBrowser {
     }
 
     getActiveTileDiv() {
+        if (this.contentDiv) {
+            let cur = this.contentDiv.querySelector('.image-block-current, .model-selected');
+            if (cur) {
+                return cur;
+            }
+        }
         if (typeof lastHistoryImageDiv != 'undefined' && lastHistoryImageDiv && this.contentDiv && this.contentDiv.contains(lastHistoryImageDiv)) {
             return lastHistoryImageDiv;
-        }
-        if (this.contentDiv) {
-            return this.contentDiv.querySelector('.image-block-current');
         }
         return null;
     }
