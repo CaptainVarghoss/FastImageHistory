@@ -48,6 +48,7 @@ class FastHistoryBrowser {
         this.everLoaded = false;
         this.multiSelectActive = false;
         this.selectedNames = new Set();
+        this.lastAnchorRelPath = null;
 
         this.ws = null;
         this.wsConnected = false;
@@ -497,6 +498,7 @@ class FastHistoryBrowser {
         this.folder = (folder || '').replace(/^\/+|\/+$/g, '');
         localStorage.setItem('fh_folder', this.folder);
         this.expandPathInTree(this.folder);
+        this.lastAnchorRelPath = null;
         this.clearMultiSelection();
         this.loadReset();
     }
@@ -847,8 +849,8 @@ class FastHistoryBrowser {
         img.classList.add('image-block-img-inner', 'fh-lazyload');
         img.dataset.thumbSrc = this.getThumbUrl(rec);
         img.alt = displayName;
-        img.addEventListener('click', () => {
-            if (this.handleMultiSelectClick(div, rec.src)) {
+        img.addEventListener('click', (e) => {
+            if (this.handleMultiSelectClick(div, rec.src, e)) {
                 return;
             }
             this.selectItem(rec, div);
@@ -864,6 +866,11 @@ class FastHistoryBrowser {
             let textBlock = createDiv(null, 'model-descblock');
             textBlock.tabIndex = 0;
             textBlock.innerHTML = `${escapeHtml(displayName)}<br>${formattedMeta}`;
+            textBlock.addEventListener('click', (e) => {
+                if (this.handleMultiSelectClick(div, rec.src, e)) {
+                    return;
+                }
+            });
             div.appendChild(textBlock);
         }
         else if (this.format.includes('Thumbnails')) {
@@ -906,8 +913,8 @@ class FastHistoryBrowser {
             div.className += ' browser-list-entry';
             let textBlock = createSpan(null, 'browser-list-entry-text');
             textBlock.innerText = displayName;
-            textBlock.addEventListener('click', () => {
-                if (this.handleMultiSelectClick(div, rec.src)) {
+            textBlock.addEventListener('click', (e) => {
+                if (this.handleMultiSelectClick(div, rec.src, e)) {
                     return;
                 }
                 this.selectItem(rec, div);
@@ -924,8 +931,8 @@ class FastHistoryBrowser {
                 let textBlock = createSpan(null, 'browser-details-list-entry-text');
                 textBlock.style.width = `calc(${pct}% - ${imgAdj}rem)`;
                 textBlock.innerHTML = detail;
-                textBlock.addEventListener('click', () => {
-                    if (this.handleMultiSelectClick(div, rec.src)) {
+                textBlock.addEventListener('click', (e) => {
+                    if (this.handleMultiSelectClick(div, rec.src, e)) {
                         return;
                     }
                     this.selectItem(rec, div);
@@ -974,6 +981,7 @@ class FastHistoryBrowser {
 
     selectItem(rec, div) {
         let fullSrc = div.dataset.src;
+        this.lastAnchorRelPath = rec.src;
         lastHistoryImage = fullSrc;
         lastHistoryImageDiv = div;
         let interpretedExisting = rec.metadata ? interpretMetadata(rec.metadata) : null;
@@ -1255,21 +1263,73 @@ class FastHistoryBrowser {
         this.syncMultiSelectHeader();
     }
 
+    applyMultiSelectionToDom() {
+        if (!this.contentDiv) {
+            return;
+        }
+        for (let el of this.contentDiv.querySelectorAll('[data-name]')) {
+            el.classList.toggle('browser-multiselect-item-selected', this.selectedNames.has(el.dataset.name));
+        }
+    }
+
+    selectRangeTo(relPath) {
+        let anchorIdx = this.lastAnchorRelPath ? this.files.findIndex(f => f.src == this.lastAnchorRelPath) : -1;
+        let targetIdx = this.files.findIndex(f => f.src == relPath);
+        if (anchorIdx != -1 && targetIdx != -1) {
+            let start = Math.min(anchorIdx, targetIdx);
+            let end = Math.max(anchorIdx, targetIdx);
+            for (let i = start; i <= end; i++) {
+                this.selectedNames.add(this.files[i].src);
+            }
+        }
+        else {
+            this.selectedNames.add(relPath);
+            this.lastAnchorRelPath = relPath;
+        }
+        this.applyMultiSelectionToDom();
+    }
+
     handleMultiSelectClick(div, relPath, event = null) {
-        if (!this.multiSelectActive) {
+        let isShift = !!(event && event.shiftKey);
+        let isCtrl = !!(event && (event.ctrlKey || event.metaKey));
+        if (!this.multiSelectActive && !isShift && !isCtrl) {
             return false;
         }
         if (event) {
             event.preventDefault();
             event.stopPropagation();
+            if (isShift && window.getSelection) {
+                window.getSelection().removeAllRanges();
+            }
         }
-        if (this.selectedNames.has(relPath)) {
-            this.selectedNames.delete(relPath);
-            div.classList.remove('browser-multiselect-item-selected');
+        if (!this.multiSelectActive) {
+            this.setMultiSelectActive(true);
+            if (isShift) {
+                this.selectRangeTo(relPath);
+            }
+            else if (isCtrl) {
+                if (this.lastAnchorRelPath && this.lastAnchorRelPath != relPath) {
+                    this.selectedNames.add(this.lastAnchorRelPath);
+                }
+                this.selectedNames.add(relPath);
+                this.lastAnchorRelPath = relPath;
+                this.applyMultiSelectionToDom();
+            }
+            this.syncMultiSelectHeader();
+            return true;
+        }
+        if (isShift) {
+            this.selectRangeTo(relPath);
         }
         else {
-            this.selectedNames.add(relPath);
-            div.classList.add('browser-multiselect-item-selected');
+            if (this.selectedNames.has(relPath)) {
+                this.selectedNames.delete(relPath);
+            }
+            else {
+                this.selectedNames.add(relPath);
+            }
+            this.lastAnchorRelPath = relPath;
+            this.applyMultiSelectionToDom();
         }
         this.syncMultiSelectHeader();
         return true;
